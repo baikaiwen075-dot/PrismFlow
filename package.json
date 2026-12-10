@@ -16,8 +16,8 @@
     "build:ui": "npm --workspace=@prismflow/ui run build",
     "build:desktop": "npm --workspace=@prismflow/desktop run build",
     "build": "npm run build:core && npm run build:ui && npm run build:desktop",
-    "typecheck": "npm --workspaces --if-present run typecheck",
-    "test": "npm --workspaces --if-present run test"
+    "typecheck": "npm run build:core && npm --workspaces --if-present run typecheck",
+    "test": "npm run build:core && npm --workspaces --if-present run test"
   },
   "engines": {
     "node": ">=20.0.0"

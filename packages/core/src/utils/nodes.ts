@@ -154,10 +154,14 @@ export function sortNodes(
   });
 }
 
+export function isUdpOnlyProtocol(protocol: ProxyProtocol): boolean {
+  return protocol === 'hysteria2' || protocol === 'tuic' || protocol === 'wireguard';
+}
+
 export function removeInvalidNodes(nodes: readonly ProxyNode[]): ProxyNode[] {
-  return nodes.filter(({ metrics }) => {
+  return nodes.filter(({ metrics, protocol }) => {
     const delayFailed = (metrics?.realDelayMs ?? 0) < 0;
     const tcpingFailed = (metrics?.tcpingMs ?? 0) < 0;
-    return !delayFailed && !tcpingFailed;
+    return !delayFailed && (isUdpOnlyProtocol(protocol) || !tcpingFailed);
   });
 }

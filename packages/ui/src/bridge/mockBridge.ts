@@ -1,4 +1,4 @@
-import { createInitialState, isValidGithubRepo, isValidHttpsUrl, MANUAL_GROUP_ID, normalizePersistedState, parseGithubRelease,
+import { createInitialState, isUdpOnlyProtocol, isValidGithubRepo, isValidHttpsUrl, MANUAL_GROUP_ID, normalizePersistedState, parseGithubRelease,
   parseProxyUris, type ActiveConnection, type AppSettings, type CoreStatus,
   type LogEntry, type NodeTestKind, type NodeTestResult, type PrismBridge, type ProxyNode,
   type SubscriptionGroup, type TestBatchProgress, type TrafficTick } from '@prismflow/core'
@@ -33,7 +33,7 @@ export function createDemoNodes() {
   return parseProxyUris(demoLinks).nodes.map((node, index) => ({
     ...node,
     groupId: groupOrder[index] ?? MANUAL_GROUP_ID,
-    metrics: { tcpingMs: 25 + index * 38, realDelayMs: 74 + index * 48, speedMbps: 168 - index * 14 },
+    metrics: { tcpingMs: isUdpOnlyProtocol(node.protocol) ? null : 25 + index * 38, realDelayMs: 74 + index * 48, speedMbps: 168 - index * 14 },
   }))
 }
 
@@ -129,6 +129,12 @@ export function createBrowserMockBridge(): PrismBridge {
     async function worker() {
       while (!current.signal.aborted && next < nodes.length) {
         const node = nodes[next++]
+        if (kind === 'tcping' && isUdpOnlyProtocol(node.protocol)) {
+          const result = { nodeId: node.id, kind, latencyMs: 0, unsupported: true } as const
+          results.push(result)
+          report(result)
+          continue
+        }
         const sample = [...node.server].reduce((sum, char) => sum + char.charCodeAt(0), node.port)
         const latencyMs = (kind === 'tcping' ? 20 : 65) + sample % 470
         const simulatedMs = kind === 'speed' ? 1400 + sample % 600 : 240 + latencyMs

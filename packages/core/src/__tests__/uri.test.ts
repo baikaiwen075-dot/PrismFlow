@@ -129,6 +129,48 @@ describe('proxy share links', () => {
     expect(parseProxyUri(serializeProxyUri(node))?.transport).toEqual(node.transport);
   });
 
+  it.each([['allowInsecure', true], ['skip-cert-verify', '1'], ['skip_cert_verify', true], ['verify_cert', false]])(
+    'imports v2rayN TCP HTTP JSON with %s, padding, and whitespace',
+    (flag, value) => {
+      const payload = Buffer.from(JSON.stringify({
+        id: ' ' + uuid + ' ', add: ' Example.com ', port: ' 443 ', ps: '香港测试',
+        net: '', type: 'http', host: 'front.example.com', path: '/proxy', headers: null,
+        security: 'aes-128-gcm', alterId: 0, tls: true, alpn: ['h2', 'http/1.1'], [flag]: value,
+      })).toString('base64');
+      const fields = {
+        protocol: 'vmess', uuid, server: 'example.com', port: 443, name: '香港测试', alterId: 0,
+        security: 'aes-128-gcm', transportHeaderType: 'http',
+        transport: { type: 'tcp', path: '/proxy', host: 'front.example.com' },
+        tls: { enabled: true, insecure: true, alpn: ['h2', 'http/1.1'] },
+      };
+      expect(parseProxyUri('vmess://' + payload.replace(/(.{48})/g, '$1 \n'))).toMatchObject(fields);
+      expect(parseProxyUri('vmess://' + encodeURIComponent(payload))).toMatchObject(fields);
+    },
+  );
+
+  it('imports 3x-ui WebSocket and Shadowrocket Base64 authority links', () => {
+    const ws = { type: 'ws', path: '/ws?ed=2048', host: 'front.example.com' };
+    const json = { ...secureVmess, net: 'ws', type: 'none', tls: '1', host: ws.host, path: ws.path };
+    expect(parseProxyUri('vmess://' + base64(JSON.stringify(json)))).toMatchObject({
+      transport: ws, tls: { enabled: true, alpn: ['h2', 'http/1.1'] },
+    });
+    const shadowrocket = base64(`chacha20-poly1305:${uuid}@[2001:db8::1]:8443`);
+    const uri = `vmess://${shadowrocket}?remarks=%E6%B5%8B%E8%AF%95&obfs=websocket&host=front.example.com&path=%2Fws%3Fed%3D2048&tls=1`;
+    const node = parseProxyUri(uri)!;
+    expect(node).toMatchObject({
+      uuid, security: 'chacha20-poly1305', server: '2001:db8::1', port: 8443, name: '测试',
+      transport: ws, tls: { enabled: true },
+    });
+    expect(connectionFields(parseProxyUri(serializeProxyUri(node))!)).toEqual(connectionFields(node));
+  });
+
+  it.each(['xhttp', 'splithttp'])('reports unsupported VMess %s transport', (net) => {
+    const raw = 'vmess://' + base64(JSON.stringify({ ...secureVmess, net }));
+    expect(parseProxyUris(raw).errors).toEqual([{
+      line: 1, raw, reason: 'XHTTP (SplitHTTP) is unsupported by sing-box',
+    }]);
+  });
+
   it('supports additional standard VMess authentication encodings', () => {
     expect(parseProxyUri(`vmess://${base64(`${uuid}:3`)}@example.com:1234?network=ws&wsPath=%2Ftest&tls=1&tlsServerName=front.example.com`)).toMatchObject({
       uuid, alterId: 3, transport: { type: 'ws', path: '/test' }, tls: { enabled: true, serverName: 'front.example.com' },

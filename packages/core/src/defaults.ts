@@ -1,6 +1,8 @@
-import type { AppSettings, PersistedState, RoutingRule, ScenarioRule } from './types.js';
+import type { AppSettings, PersistedState, ProxyNode, RoutingRule, ScenarioRule } from './types.js';
+import { isUdpOnlyProtocol } from './utils/nodes.js';
 
 export const MANUAL_GROUP_ID = 'manual';
+export const DEFAULT_UPDATE_REPO = 'baikaiwen075-dot/PrismFlow';
 
 export function createDefaultSettings(): AppSettings {
   return {
@@ -19,7 +21,8 @@ export function createDefaultSettings(): AppSettings {
     dnsRemote: 'https://1.1.1.1/dns-query',
     dnsDirect: 'https://223.5.5.5/dns-query',
     fakeIpEnabled: false,
-    delayTestUrl: 'https://www.gstatic.com/generate_204',
+    updateRepo: DEFAULT_UPDATE_REPO,
+    delayTestUrl: 'http://www.gstatic.com/generate_204',
     delayTestTimeoutMs: 5000,
     delayTestConcurrency: 8,
     speedTestUrl: 'https://speed.cloudflare.com/__down?bytes=10485760',
@@ -106,13 +109,17 @@ export function normalizePersistedState(raw: unknown): PersistedState {
     !(raw.activeNodeId === null || typeof raw.activeNodeId === 'string')) return initial;
   return {
     ...initial,
-    nodes: raw.nodes,
+    nodes: (raw.nodes as ProxyNode[]).map((node) =>
+      node?.metrics?.tcpingMs != null && isUdpOnlyProtocol(node.protocol)
+        ? { ...node, metrics: { ...node.metrics, tcpingMs: null } }
+        : node),
     groups: raw.groups,
     rules: raw.rules,
     activeNodeId: raw.activeNodeId,
     scenarios: Array.isArray(raw.scenarios) ? raw.scenarios.filter(isScenario) : initial.scenarios,
     settings: {
       ...initial.settings, ...raw.settings,
+      updateRepo: (typeof raw.settings.updateRepo === 'string' && raw.settings.updateRepo.trim()) || DEFAULT_UPDATE_REPO,
       perAppProxy: { ...initial.settings.perAppProxy, ...(isRecord(raw.settings.perAppProxy) ? raw.settings.perAppProxy : {}) },
       webdavSync: { ...initial.settings.webdavSync, ...(isRecord(raw.settings.webdavSync) ? raw.settings.webdavSync : {}) },
     },

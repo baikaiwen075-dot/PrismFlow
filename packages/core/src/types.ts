@@ -227,7 +227,8 @@ export interface ActiveConnection {
 export type NodeTestKind = 'tcping' | 'realDelay' | 'speed';
 
 export type NodeTestResult = { nodeId: string; error?: string } & (
-  | { kind: 'tcping' | 'realDelay'; latencyMs: number }
+  | { kind: 'tcping'; latencyMs: number; unsupported?: boolean }
+  | { kind: 'realDelay'; latencyMs: number }
   | { kind: 'speed'; bytesPerSecond: number; peakBytesPerSecond?: number; bytesDownloaded?: number }
 );
 

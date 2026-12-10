@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import {
-  ArrowDownUp, ChevronDown, ClipboardPaste, Copy, Ellipsis, FolderInput, Gauge, ImageUp,
+  ArrowDownUp, Camera, ChevronDown, ClipboardPaste, Copy, Ellipsis, FolderInput, Gauge, ImageUp,
   ListFilter, Monitor, Pencil, Plus, QrCode, Search, Zap,
 } from 'lucide-react'
 import {
-  deduplicateNodes, filterNodes, MANUAL_GROUP_ID, parseProxyUris, parseSubscriptionContent,
+  deduplicateNodes, filterNodes, isUdpOnlyProtocol, MANUAL_GROUP_ID, parseProxyUris, parseSubscriptionContent,
   removeInvalidNodes, serializeProxyUri, sortNodes,
   type NodeSortKey, type NodeTestKind, type NodeTestResult, type ProxyNode, type ProxyProtocol,
   type SortDirection, type TestBatchProgress,
@@ -41,6 +41,7 @@ function Speed({ value }: { value?: number | null }) {
 export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
   const prism = usePrism()
   const { state, active, status, platform, bridge, t, busy, commit, report, setNotice, moveNodesToGroup } = prism
+  const isAndroid = platform === 'android'
 
   const [group, setGroup] = useState('')
   const [query, setQuery] = useState('')
@@ -108,20 +109,21 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
   }, [importText, qrBusy, t])
 
   async function scanImageFile(file?: File) {
-    if (!file) return
+    if (!file || qrBusy) return
+    const notFound = t(isAndroid ? 'qrImageNotFound' : 'qrNotFound')
     setQrMenuOpen(false)
     setQrBusy(true)
     try {
       const data = await decodeQrFromImageBlob(file)
       if (!data) {
-        setQrDialog({ hint: t('qrNotFound') })
+        setQrDialog({ hint: notFound })
         return
       }
       if (!importText(data)) {
         setQrDialog({ hint: t('qrNoValidNodes') })
       }
     } catch {
-      setQrDialog({ hint: t('qrNotFound') })
+      setQrDialog({ hint: notFound })
     } finally {
       setQrBusy(false)
     }
@@ -129,7 +131,7 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
 
   // Global Ctrl+S shortcut for "扫描屏幕上的二维码" while on Nodes page
   useEffect(() => {
-    if (!isActiveView) return
+    if (!isActiveView || isAndroid) return
     const onKeyDown = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return
       if (event.key.toLowerCase() !== 's') return
@@ -141,7 +143,7 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [isActiveView, scanScreenQr])
+  }, [isActiveView, isAndroid, scanScreenQr])
 
   // Close QR popover on outside click / Escape
   useEffect(() => {
@@ -267,15 +269,15 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
         </Button>
         {qrMenuOpen && (
           <div className="qr-menu-popover" role="menu" aria-label={t('scanQr')}>
-            <button type="button" role="menuitem" className="qr-menu-item" onClick={() => void scanScreenQr()}>
+            {!isAndroid && <button type="button" role="menuitem" className="qr-menu-item" onClick={() => void scanScreenQr()}>
               <span className="qr-menu-item-main"><Monitor size={15} />{t('scanScreenQr')}</span>
               <span className="qr-menu-shortcut">Ctrl+S</span>
-            </button>
+            </button>}
             <button type="button" role="menuitem" className="qr-menu-item" onClick={() => { setQrMenuOpen(false); qrImageInputRef.current?.click() }}>
               <span className="qr-menu-item-main"><ImageUp size={15} />{t('scanImageQr')}</span>
             </button>
             <button type="button" role="menuitem" className="qr-menu-item" onClick={() => { setQrMenuOpen(false); setQrDialog({}) }}>
-              <span className="qr-menu-item-main"><QrCode size={15} />{t('scanCameraQr')}</span>
+              <span className="qr-menu-item-main"><Camera size={15} />{t('scanCameraQr')}</span>
             </button>
           </div>
         )}
@@ -425,7 +427,11 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
           </td>
           <td className="node-name"><strong>{node.name}</strong><small>{node.server}:{node.port}</small></td>
           <td className="node-protocol"><span className="protocol">{node.protocol}</span></td>
-          <td className="node-metric" data-label={t('tcping')}><Latency value={node.metrics?.tcpingMs} /></td>
+          <td className="node-metric" data-label={t('tcping')}>
+            {isUdpOnlyProtocol(node.protocol) && node.metrics?.tcpingMs == null
+              ? <span className="pill metric neutral" title={t('udpTcpingHint')}>UDP</span>
+              : <Latency value={node.metrics?.tcpingMs} />}
+          </td>
           <td className="node-metric" data-label={t('realDelay')}><Latency value={node.metrics?.realDelayMs} /></td>
           <td className="node-metric" data-label={t('speed')}><Speed value={node.metrics?.speedMbps} /></td>
           <td className="node-row-actions"><div className="toolbar">

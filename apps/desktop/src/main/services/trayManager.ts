@@ -1,4 +1,5 @@
 import { Menu, nativeImage, Tray } from 'electron';
+import { join } from 'node:path';
 import type { AppSettings, CoreStatus, RoutingMode, SystemProxyMode } from '@prismflow/core';
 
 interface TrayActions {
@@ -42,14 +43,6 @@ const trayText = {
   },
 } as const;
 
-// Electron nativeImage Bitmap uses BGRA byte order on Windows.
-const STATE_BGRA: Record<TrayColorState, readonly [number, number, number, number]> = {
-  idle: [0xff, 0x7a, 0x00, 0xff],  // Apple Blue   #007AFF (disconnected)
-  core: [0x59, 0xc7, 0x34, 0xff],  // Apple Green  #34C759 (core running only)
-  proxy: [0x30, 0x3b, 0xff, 0xff], // Apple Red    #FF3B30 (system proxy active, v2rayN style)
-  tun: [0xde, 0x52, 0xaf, 0xff],   // Apple Purple #AF52DE (TUN mode active)
-};
-
 export function resolveTrayColorState(
   running: boolean,
   proxy: SystemProxyMode,
@@ -61,32 +54,17 @@ export function resolveTrayColorState(
   return 'core';
 }
 
-function buildTrayIcon(state: TrayColorState) {
-  const size = 32;
-  const pixels = Buffer.alloc(size * size * 4);
-  const background = Buffer.from(STATE_BGRA[state]);
-  const glyph = Buffer.from([0xff, 0xff, 0xff, 0xff]);
-  for (let y = 1; y < size - 1; y++) {
-    for (let x = 1; x < size - 1; x++) {
-      const cornerX = Math.max(0, 7 - x, x - 24);
-      const cornerY = Math.max(0, 7 - y, y - 24);
-      if (cornerX ** 2 + cornerY ** 2 > 36) continue;
-      const distance = Math.abs(x - 15.5);
-      const outer = y >= 6 && y <= 24 && distance <= (y - 5) * 0.54;
-      const inner = y >= 13 && y <= 20 && distance <= (y - 12) * 0.54;
-      (outer && !inner ? glyph : background).copy(pixels, (y * size + x) * 4);
-    }
-  }
-  return nativeImage.createFromBitmap(pixels, { width: size, height: size });
+function loadIcon(state: TrayColorState) {
+  return nativeImage.createFromPath(join(__dirname, `icon-${state}.png`));
 }
 
 export class TrayManager {
   private readonly tray: Tray;
   private readonly icons: Record<TrayColorState, Electron.NativeImage> = {
-    idle: buildTrayIcon('idle'),
-    core: buildTrayIcon('core'),
-    proxy: buildTrayIcon('proxy'),
-    tun: buildTrayIcon('tun'),
+    idle: loadIcon('idle'),
+    core: loadIcon('core'),
+    proxy: loadIcon('proxy'),
+    tun: loadIcon('tun'),
   };
 
   constructor(private readonly actions: TrayActions) {
@@ -133,6 +111,8 @@ export class TrayManager {
       { label: labels.quit, click: () => this.actions.quit() },
     ]));
   }
+
+  getWindowIcon(state: TrayColorState): Electron.NativeImage { return this.icons[state]; }
 
   destroy(): void { this.tray.destroy(); }
 }

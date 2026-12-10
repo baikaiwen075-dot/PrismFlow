@@ -12,7 +12,15 @@ extraResources:
       - '**/*'
 npmRebuild: false
 win:
+  icon: dist/icon.ico
   target:
     - nsis
     - zip
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  perMachine: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  deleteAppDataOnUninstall: false
 artifactName: ${productName}-${version}-${arch}.${ext}

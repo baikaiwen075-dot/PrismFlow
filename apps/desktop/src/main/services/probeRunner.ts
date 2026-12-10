@@ -1,12 +1,13 @@
 import { createConnection, createServer, type Server } from 'node:net';
 import { performance } from 'node:perf_hooks';
+import { finished } from 'node:stream/promises';
 import {
-  buildProbeBatchConfig,
+  buildProbeBatchConfig, isUdpOnlyProtocol,
   type AppSettings, type NodeTestKind, type NodeTestResult, type ProxyNode,
   type SingBoxConfigOptions, type TestBatchProgress,
 } from '@prismflow/core';
 import { launchCore, portReady, waitForCore, type RunningCore } from './coreProcess';
-import { proxyGet } from './proxyHttp';
+import { createProxyClient } from './proxyHttp';
 
 type Progress = (event: TestBatchProgress) => void;
 type Launch = (configJson: string, ports: number[], signal: AbortSignal) => Promise<RunningCore>;
@@ -64,13 +65,34 @@ function failed(kind: NodeTestKind, nodeId: string, error: unknown): NodeTestRes
 async function throughProxy(
   kind: 'realDelay' | 'speed', nodeId: string, port: number, url: string, timeoutMs: number, signal: AbortSignal,
 ): Promise<NodeTestResult> {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  const started = performance.now();
-  const reply = await proxyGet(url, port, AbortSignal.any([signal, timeout]));
+  const proxy = createProxyClient(port);
+  const probeSignal = (timeout: AbortSignal) => AbortSignal.any([signal, timeout]);
   try {
     if (kind === 'realDelay') {
-      return { nodeId, kind, latencyMs: Math.max(1, Math.round(performance.now() - started)) };
+      const measure = async (warmUp: boolean) => {
+        const started = performance.now();
+        const reply = await proxy.get(url, probeSignal(AbortSignal.timeout(timeoutMs)));
+        const latency = Math.max(1, Math.round(performance.now() - started));
+        try {
+          if (warmUp) {
+            reply.response.resume();
+            await finished(reply.response, { cleanup: true });
+          }
+          return latency;
+        } finally {
+          reply.close();
+        }
+      };
+      const warmUp = await measure(true);
+      const latencyMs = await measure(false).catch(() => {
+        signal.throwIfAborted();
+        return warmUp;
+      });
+      return { nodeId, kind, latencyMs };
     }
+
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const reply = await proxy.get(url, probeSignal(timeout));
     let bytesDownloaded = 0;
     let peak = 0;
     let sampleBytes = 0;
@@ -96,7 +118,7 @@ async function throughProxy(
     const peakBytesPerSecond = Math.max(peak, bytesPerSecond, rate(sampleBytes, end - sampleStart));
     return { nodeId, kind, bytesDownloaded, bytesPerSecond, peakBytesPerSecond };
   } finally {
-    reply.close();
+    proxy.close();
   }
 }
 
@@ -117,10 +139,10 @@ export class ProbeRunner {
   testTcping(nodes: ProxyNode[], timeoutMs: number, concurrency: number, progress?: Progress): Promise<NodeTestResult[]> {
     const timeout = duration(timeoutMs);
     return this.run(nodes, 'tcping', progress, (signal, emit) => this.pool(nodes, concurrency, signal, emit, 'tcping',
-      async (node) => ({
-        nodeId: node.id, kind: 'tcping',
-        latencyMs: await tcpLatency(node, AbortSignal.any([signal, AbortSignal.timeout(timeout)])),
-      })));
+      async (node) => isUdpOnlyProtocol(node.protocol)
+        ? { nodeId: node.id, kind: 'tcping', latencyMs: 0, unsupported: true }
+        : { nodeId: node.id, kind: 'tcping',
+          latencyMs: await tcpLatency(node, AbortSignal.any([signal, AbortSignal.timeout(timeout)])) }));
   }
 
   testRealDelay(nodes: ProxyNode[], settings: AppSettings, progress?: Progress): Promise<NodeTestResult[]> {

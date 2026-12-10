@@ -118,6 +118,26 @@ describe('buildOutboundFromNode', () => {
     expect(buildOutboundFromNode({ ...base, protocol: 'http', tls: { enabled: false } })).not.toHaveProperty('tls');
   });
 
+  it('compiles VMess TCP HTTP camouflage with optional host and path', () => {
+    const vmess = { ...base, protocol: 'vmess', uuid, transportHeaderType: 'http' } as const;
+    expect(buildOutboundFromNode(vmess)).toMatchObject({ security: 'auto', transport: { type: 'http' } });
+    expect(buildOutboundFromNode({
+      ...vmess, security: ' unexpected ', transport: { type: 'tcp', host: 'a.example.com, b.example.com', path: '/proxy' },
+    })).toMatchObject({ security: 'auto', transport: { type: 'http', host: ['a.example.com', 'b.example.com'], path: '/proxy' } });
+    expect(buildOutboundFromNode({ ...vmess, security: '' }).security).toBe('auto');
+  });
+
+  it.each([
+    { protocol: 'vless', uuid }, { protocol: 'vmess', uuid }, { protocol: 'trojan', password: 'synthetic' },
+  ] as const)('compiles WebSocket early data for $protocol and preserves other query parameters', (credentials) => {
+    expect(buildOutboundFromNode({
+      ...base, ...credentials, transport: { type: 'ws', path: '/ws?key=a+b&ed=2048&tag=%2F', host: 'edge.example.com' },
+    }).transport).toEqual({
+      type: 'ws', path: '/ws?key=a+b&tag=%2F', headers: { Host: 'edge.example.com' },
+      max_early_data: 2048, early_data_header_name: 'Sec-WebSocket-Protocol',
+    });
+  });
+
   it('keeps a restricted WireGuard peer in the baseline outbound', () => {
     expect(buildOutboundFromNode({ ...wireguard, allowedIps: ['192.0.2.0/24'] })).toEqual({
       type: 'wireguard', tag: 'proxy', private_key: 'test-private', local_address: wireguard.localAddress,
@@ -132,7 +152,7 @@ describe('buildOutboundFromNode', () => {
   it('reports incompatible framing instead of silently changing it', () => {
     expect(() => buildOutboundFromNode({ ...proxy, encryption: 'mock-encryption' })).toThrow(/VLESS encryption/);
     expect(() => buildOutboundFromNode({
-      ...base, protocol: 'vmess', uuid, transportHeaderType: 'http', transport: { type: 'tcp' },
+      ...base, protocol: 'vmess', uuid, transportHeaderType: 'unknown', transport: { type: 'tcp' },
     })).toThrow(/VMess TCP header/);
   });
 });

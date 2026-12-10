@@ -56,7 +56,7 @@ export function testedMetrics(result: NodeTestResult) {
       ? -1 : result.bytesPerSecond * 8 / 1_000_000 }
   }
   const latency = result.error || !Number.isFinite(result.latencyMs) || result.latencyMs < 0 ? -1 : result.latencyMs
-  return result.kind === 'tcping' ? { lastTestedAt, tcpingMs: latency } : { lastTestedAt, realDelayMs: latency }
+  return result.kind === 'tcping' ? { lastTestedAt, tcpingMs: result.unsupported ? null : latency } : { lastTestedAt, realDelayMs: latency }
 }
 
 export function validateNode(node: ProxyNode) {

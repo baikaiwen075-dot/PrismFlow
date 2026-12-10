@@ -75,7 +75,17 @@ function buildTransport(transport: TransportSettings | undefined): Record<string
   switch (type) {
     case 'ws': {
       const hasHostHeader = Object.keys(headers ?? {}).some((name) => name.toLowerCase() === 'host');
-      return defined({ type, path, headers: host && !hasHostHeader ? { ...headers, Host: host } : headers });
+      const [pathname, query] = path?.split(/\?(.*)/s) ?? [];
+      const params = query?.split('&') ?? [];
+      const earlyData = params.find((param) => /^ed=\d+$/.test(param));
+      const size = earlyData ? Number(earlyData.slice(3)) : 0;
+      const enabled = Number.isSafeInteger(size) && size > 0;
+      const remaining = params.filter((param) => !/^ed=/.test(param)).join('&');
+      return defined({
+        type, path: enabled ? (pathname || '/') + (remaining ? '?' + remaining : '') : path,
+        headers: host && !hasHostHeader ? { ...headers, Host: host } : headers,
+        ...(enabled && { max_early_data: size, early_data_header_name: 'Sec-WebSocket-Protocol' }),
+      });
     }
     case 'grpc':
       return defined({ type, service_name: serviceName ?? path });
@@ -101,15 +111,20 @@ export function buildOutboundFromNode(node: ProxyNode, tag = 'proxy'): Record<st
         throw new Error('This VLESS encryption mode is unsupported by sing-box');
       }
       return defined({ ...base, uuid: node.uuid, flow: node.flow, tls, transport });
-    case 'vmess':
+    case 'vmess': {
+      const header = node.transportHeaderType?.trim().toLowerCase();
+      const headerHttp = (!node.transport || node.transport.type === 'tcp') && header === 'http';
       if ((!node.transport || node.transport.type === 'tcp')
-        && node.transportHeaderType && node.transportHeaderType !== 'none') {
+        && header && header !== 'none' && !headerHttp) {
         throw new Error('This VMess TCP header type is unsupported by sing-box');
       }
+      const security = node.security?.trim().toLowerCase() ?? '';
       return defined({
         ...base, uuid: node.uuid, alter_id: node.alterId ?? 0,
-        security: node.security ?? 'auto', tls, transport,
+        security: ['auto', 'none', 'zero', 'aes-128-gcm', 'chacha20-poly1305', 'aes-128-ctr'].includes(security) ? security : 'auto',
+        tls, transport: headerHttp ? buildTransport({ ...node.transport, type: 'http' }) : transport,
       });
+    }
     case 'trojan':
       return defined({ ...base, password: node.password, tls: node.tls ? tls : { enabled: true }, transport });
     case 'shadowsocks':

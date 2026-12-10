@@ -53,7 +53,9 @@ export function readTls(query: URLSearchParams, enabledByDefault = false): TlsSe
   const security = queryValue(query, 'security')?.toLowerCase();
   const mode = queryValue(query, 'tls')?.toLowerCase();
   const serverName = queryValue(query, 'sni', 'serverName', 'tlsServerName');
-  const insecure = readFlag(queryValue(query, 'allowInsecure', 'allow_insecure', 'insecure', 'tlsAllowInsecure'));
+  const insecure = readFlag(queryValue(query,
+    'allowInsecure', 'allow_insecure', 'skip-cert-verify', 'skip_cert_verify', 'insecure', 'tlsAllowInsecure'))
+    ?? (readFlag(queryValue(query, 'verify_cert')) === false ? true : undefined);
   const alpn = commaList(queryValue(query, 'alpn'));
   const fingerprint = queryValue(query, 'fp');
   const disableSni = readFlag(queryValue(query, 'disable_sni'));
@@ -87,7 +89,7 @@ function readHeaders(input?: string): Record<string, string> | undefined {
 }
 
 export function readTransport(query: URLSearchParams): TransportSettings | undefined {
-  const network = queryValue(query, 'type', 'network', 'net')?.toLowerCase();
+  const network = queryValue(query, 'type', 'network', 'net')?.trim().toLowerCase();
   const path = queryValue(query, 'path', 'wsPath');
   const host = queryValue(query, 'host', 'wsHost');
   const serviceName = queryValue(query, 'serviceName', 'service_name');
@@ -96,6 +98,9 @@ export function readTransport(query: URLSearchParams): TransportSettings | undef
 
   const type = network === 'h2' ? 'http' : network === 'raw' || network === 'none' ? 'tcp' : network ?? 'tcp';
   switch (type) {
+    case 'xhttp':
+    case 'splithttp':
+      throw new ShareLinkError('XHTTP (SplitHTTP) is unsupported by sing-box');
     case 'tcp':
     case 'ws':
     case 'grpc':

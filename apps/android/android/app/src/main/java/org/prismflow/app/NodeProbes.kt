@@ -2,9 +2,11 @@ package org.prismflow.app
 
 import android.content.Context
 import android.os.SystemClock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -24,6 +26,9 @@ internal object NodeProbes {
     private val loopback = InetAddress.getByName("127.0.0.1")
 
     fun tcping(node: JSONObject, timeout: Int): JSONObject {
+        if (node.getString("protocol") in listOf("hysteria2", "tuic", "wireguard")) {
+            return JSONObject().put("latencyMs", 0).put("unsupported", true)
+        }
         val start = SystemClock.elapsedRealtime()
         Socket().use { it.connect(InetSocketAddress(node.getString("server"), node.getInt("port")), timeout) }
         return JSONObject().put("latencyMs", SystemClock.elapsedRealtime() - start)
@@ -37,18 +42,52 @@ internal object NodeProbes {
         inbound.put("listen_port", port)
         LibboxAdapter.start(context, config.toString()).use {
             val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress(loopback, port))
-            val connection = url.openConnection(proxy) as HttpURLConnection
-            return connection.useConnection {
-                it.instanceFollowRedirects = false
-                it.connectTimeout = timeout
-                it.readTimeout = timeout
-                it.setRequestProperty("Accept-Encoding", "identity")
+            fun connect() = (url.openConnection(proxy) as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = timeout
+                readTimeout = timeout
+                setRequestProperty("Accept-Encoding", "identity")
+            }
+            if (speed) return connect().useConnection {
                 val started = SystemClock.elapsedRealtime()
-                require(it.responseCode in 200..299) { "Probe returned an HTTP error" }
-                if (speed) download(it, started, timeout)
-                else JSONObject().put("latencyMs", SystemClock.elapsedRealtime() - started)
+                checkResponse(it)
+                download(it, started, timeout)
+            }
+
+            val warmUp = connect()
+            try {
+                val started = SystemClock.elapsedRealtime()
+                checkResponse(warmUp)
+                val warmLatency = SystemClock.elapsedRealtime() - started
+                warmUp.inputStream.use { stream ->
+                    val buffer = ByteArray(4096)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        if (SystemClock.elapsedRealtime() - started >= timeout) throw IOException("Probe timed out")
+                        if (stream.read(buffer) < 0) break
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                val latency = try {
+                    connect().useConnection {
+                        val measured = SystemClock.elapsedRealtime()
+                        checkResponse(it)
+                        SystemClock.elapsedRealtime() - measured
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: IOException) {
+                    warmLatency
+                }
+                return JSONObject().put("latencyMs", latency.coerceAtLeast(1))
+            } finally {
+                warmUp.disconnect()
             }
         }
+    }
+
+    private fun checkResponse(connection: HttpURLConnection) {
+        if (connection.responseCode !in 200..299) throw IOException("Probe returned an HTTP error")
     }
 
     private suspend fun download(connection: HttpURLConnection, started: Long, timeout: Int): JSONObject {

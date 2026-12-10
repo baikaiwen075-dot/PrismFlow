@@ -830,6 +830,9 @@ svg { flex: none; }
   gap: 8px;
 }
 
+.qr-actions-android { grid-template-columns: minmax(0, 1fr); }
+.qr-actions-android .qr-action-tile { flex-direction: row; align-items: center; }
+
 .qr-action-tile {
   padding: 14px 12px;
   border-radius: 14px;
@@ -1280,6 +1283,34 @@ textarea { resize: vertical; width: 100%; }
 .settings-utilities .panel-heading, .settings-utilities .switch-label { margin-bottom: 12px; }
 .settings-note { margin: 8px 0; font-size: 12.5px; }
 
+.settings-advanced {
+  min-width: 0;
+  background: var(--canvas-white);
+  border-radius: 22px;
+}
+.settings-advanced > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  padding: 12px 18px;
+  border-radius: inherit;
+  list-style: none;
+  font-size: 16px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.settings-advanced > summary::-webkit-details-marker { display: none; }
+.settings-advanced > summary:hover { background: var(--surface-subtle); }
+.settings-advanced > summary svg {
+  flex: none;
+  color: var(--ink-secondary);
+  transition: transform 160ms var(--ease-press);
+}
+.settings-advanced[open] > summary svg { transform: rotate(180deg); }
+.settings-advanced-content { display: grid; gap: 12px; padding: 0 14px 14px; }
+.settings-advanced-content .panel { background: var(--canvas-gray); }
 .rule-set-settings { grid-template-columns: minmax(0, 1fr); }
 .update-card { display: grid; align-content: start; gap: 12px; overflow-wrap: anywhere; }
 .update-card > h2 { margin-bottom: 0; }

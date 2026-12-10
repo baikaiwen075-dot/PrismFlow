@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { Download, ExternalLink, Search, Upload } from 'lucide-react'
-import { isValidGithubRepo, type AppSettings, type InstalledAppInfo, type PersistedState, type UpdateCheckResult } from '@prismflow/core'
+import { ChevronDown, Download, ExternalLink, Search, Upload } from 'lucide-react'
+import { DEFAULT_UPDATE_REPO, isValidGithubRepo, type AppSettings, type InstalledAppInfo, type PersistedState, type UpdateCheckResult } from '@prismflow/core'
 import { exportBackup, parseBackup, validMirrorPrefix, validSettings, validUrlTestInterval } from '../backup'
 import { Button, Confirm, Empty, Field, PageTitle, Panel, Switch } from '../components/ui'
 import type { Message } from '../i18n'
@@ -10,7 +10,7 @@ const delayFields = ['delayTestUrl', 'delayTestTimeoutMs', 'delayTestConcurrency
 const speedFields = ['speedTestUrl', 'speedTestTimeoutMs', 'speedTestConcurrency'] as const
 const versionLabel = (version: string) => 'v' + version.replace(/^v/, '')
 
-function UpdateCard({ repo, onRepoChange }: { repo: string; onRepoChange: (repo: string) => void }) {
+function UpdateCard({ repo }: { repo: string }) {
   const { bridge, state, t } = usePrism()
   const [appVersion, setAppVersion] = useState<string>()
   const [checking, setChecking] = useState(false)
@@ -48,8 +48,6 @@ function UpdateCard({ repo, onRepoChange }: { repo: string; onRepoChange: (repo:
   return <Panel title={t('versionUpdates')} className="update-card">
     <div className="panel-heading"><span className="muted">{t('currentVersion')}</span>
       <strong>{appVersion ? versionLabel(appVersion) : t(appVersion === undefined ? 'loading' : 'versionUnavailable')}</strong></div>
-    <Field label={t('updateRepo')}><input value={repo} placeholder="owner/PrismFlow" spellCheck={false} autoComplete="off"
-      onChange={(event) => { setFeedback(undefined); onRepoChange(event.target.value) }} /></Field>
     <div role="status" className="toolbar update-status">
       <Button disabled={checking} onClick={() => void check()}>{t(checking ? 'checkingUpdate' : 'checkUpdate')}</Button>
       {result && !result.hasUpdate && <span className="pill good">{t('upToDate')} ({versionLabel(result.currentVersion)})</span>}
@@ -114,7 +112,7 @@ export function SettingsView() {
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const next = { ...patch }
-    if (patch.updateRepo !== undefined) next.updateRepo = patch.updateRepo.trim()
+    if (patch.updateRepo !== undefined) next.updateRepo = patch.updateRepo.trim() || DEFAULT_UPDATE_REPO
     if (patch.ruleSetMirrorPrefix !== undefined) next.ruleSetMirrorPrefix = patch.ruleSetMirrorPrefix.trim()
     if (patch.ruleSetUrlTestInterval !== undefined) next.ruleSetUrlTestInterval = patch.ruleSetUrlTestInterval.trim() || undefined
     const candidate = { ...state.settings, ...next }
@@ -178,21 +176,7 @@ export function SettingsView() {
             <Switch label={t('allowLan')} checked={settings.allowLan} onChange={(value) => set('allowLan', value)} />
           </div>
         </Panel>
-        <Panel title={t('ruleSetSettings')}>
-          <div className="form-grid rule-set-settings">
-            <Field label={t('ruleSetMirrorPrefix')}><input type="url" value={settings.ruleSetMirrorPrefix ?? ''}
-              spellCheck={false} placeholder={t('defaultRuleSetDownload')} onChange={(event) => set('ruleSetMirrorPrefix', event.target.value)} /></Field>
-            <Field label={t('ruleSetUrlTestInterval')}><input value={settings.ruleSetUrlTestInterval ?? ''}
-              spellCheck={false} placeholder="3m" onChange={(event) => set('ruleSetUrlTestInterval', event.target.value)} /></Field>
-          </div>
-        </Panel>
-        <UpdateCard repo={settings.updateRepo ?? ''} onRepoChange={(repo) => set('updateRepo', repo)} />
-        <Panel title={t('dns')}>
-          <div className="form-grid">
-            {stringField('dnsRemote', settings.dnsRemote)}{stringField('dnsDirect', settings.dnsDirect)}
-            <Switch label={t('fakeIpEnabled')} checked={settings.fakeIpEnabled} onChange={(value) => set('fakeIpEnabled', value)} />
-          </div>
-        </Panel>
+        <UpdateCard repo={settings.updateRepo?.trim() || DEFAULT_UPDATE_REPO} />
         {windows && <Panel title={t('windows')}>
           <div className="form-grid">
             {select('systemProxyMode', [['clear', 'proxyClear'], ['set', 'proxySet'], ['keep', 'proxyKeep']])}
@@ -201,10 +185,6 @@ export function SettingsView() {
             <div className="settings-status"><span>{t('admin')}</span><span className={'pill ' + (admin ? 'good' : '')}>{admin === undefined ? '—' : t(admin ? 'yes' : 'no')}</span></div>
           </div>
         </Panel>}
-        <Panel title={t('tests')} className="span-two">
-          <div className="test-settings">{[delayFields, speedFields].map((fields) =>
-            <div key={fields[0]} className="form-grid test-inputs">{fields.map(testField)}</div>)}</div>
-        </Panel>
         {android && <Panel title={t('perApp')}>
           <Field label={t('perApp')}><select value={appSettings.mode} onChange={(event) =>
             set('perAppProxy', { ...appSettings, mode: event.target.value as typeof appSettings.mode })}>
@@ -235,6 +215,33 @@ export function SettingsView() {
           </div>
           <p className="muted settings-note">{t('webdavNote')}</p>
         </Panel>
+        <details className="settings-advanced span-two" onInvalidCapture={(event) => { event.currentTarget.open = true }}>
+          <summary>{t('advancedSettings')}<ChevronDown size={18} aria-hidden="true" /></summary>
+          <div className="settings-advanced-content">
+            <Panel title={t('ruleSetSettings')}>
+              <div className="form-grid rule-set-settings">
+                <Field label={t('ruleSetMirrorPrefix')}><input type="url" value={settings.ruleSetMirrorPrefix ?? ''}
+                  spellCheck={false} placeholder={t('defaultRuleSetDownload')} onChange={(event) => set('ruleSetMirrorPrefix', event.target.value)} /></Field>
+                <Field label={t('ruleSetUrlTestInterval')}><input value={settings.ruleSetUrlTestInterval ?? ''}
+                  spellCheck={false} placeholder="3m" onChange={(event) => set('ruleSetUrlTestInterval', event.target.value)} /></Field>
+              </div>
+            </Panel>
+            <Panel title={t('dns')}>
+              <div className="form-grid">
+                {stringField('dnsRemote', settings.dnsRemote)}{stringField('dnsDirect', settings.dnsDirect)}
+                <Switch label={t('fakeIpEnabled')} checked={settings.fakeIpEnabled} onChange={(value) => set('fakeIpEnabled', value)} />
+              </div>
+            </Panel>
+            <Panel title={t('tests')}>
+              <div className="test-settings">{[delayFields, speedFields].map((fields) =>
+                <div key={fields[0]} className="form-grid test-inputs">{fields.map(testField)}</div>)}</div>
+            </Panel>
+            <Panel title={t('updateRepo')}>
+              <input aria-label={t('updateRepo')} value={settings.updateRepo ?? ''} placeholder={DEFAULT_UPDATE_REPO}
+                spellCheck={false} autoComplete="off" onChange={(event) => set('updateRepo', event.target.value)} />
+            </Panel>
+          </div>
+        </details>
       </div>
       <div className="settings-save"><Button onClick={() => setPatch({})} disabled={!Object.keys(patch).length || busy}>{t('cancel')}</Button>
         <Button className="primary" type="submit" disabled={!Object.keys(patch).length || busy}>{t('save')}</Button></div>

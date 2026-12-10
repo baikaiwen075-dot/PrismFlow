@@ -13,19 +13,25 @@ export function QrScannerDialog({
   onClose: () => void
   initialHint?: string
 }) {
-  const { t } = usePrism()
+  const { platform, t } = usePrism()
+  const isAndroid = platform === 'android'
   const fileRef = useRef<HTMLInputElement>(null)
   const videoRef = useRef<HTMLVideoElement>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const rafRef = useRef<number | null>(null)
+  const cameraAttempt = useRef(0)
+  const busyRef = useRef(false)
 
   const [scanning, setScanning] = useState(false)
+  const [cameraPending, setCameraPending] = useState(false)
   const [cameraActive, setCameraActive] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [message, setMessage] = useState<string | undefined>(initialHint)
   const [isError, setIsError] = useState(Boolean(initialHint))
 
   const stopCamera = useCallback(() => {
+    cameraAttempt.current++
+    setCameraPending(false)
     if (rafRef.current !== null) {
       window.cancelAnimationFrame(rafRef.current)
       rafRef.current = null
@@ -50,7 +56,11 @@ export function QrScannerDialog({
     setMessage(t('qrNoValidNodes'))
   }, [onClose, onDecoded, stopCamera, t])
 
+  const imageNotFound = t(isAndroid ? 'qrImageNotFound' : 'qrNotFound')
   const processBlob = useCallback(async (blob: Blob) => {
+    if (busyRef.current) return
+    busyRef.current = true
+    stopCamera()
     setScanning(true)
     setIsError(false)
     setMessage(undefined)
@@ -58,19 +68,21 @@ export function QrScannerDialog({
       const data = await decodeQrFromImageBlob(blob)
       if (!data) {
         setIsError(true)
-        setMessage(t('qrNotFound'))
+        setMessage(imageNotFound)
         return
       }
       handleDecodedText(data)
     } catch {
       setIsError(true)
-      setMessage(t('qrNotFound'))
+      setMessage(imageNotFound)
     } finally {
+      busyRef.current = false
       setScanning(false)
     }
-  }, [handleDecodedText, t])
+  }, [handleDecodedText, imageNotFound, stopCamera])
 
   useEffect(() => {
+    if (isAndroid) return
     const onPaste = (event: ClipboardEvent) => {
       const items = event.clipboardData?.items
       if (!items) return
@@ -87,22 +99,31 @@ export function QrScannerDialog({
     }
     window.addEventListener('paste', onPaste)
     return () => window.removeEventListener('paste', onPaste)
-  }, [processBlob])
+  }, [isAndroid, processBlob])
 
   async function scanScreen() {
+    if (busyRef.current) return
+    busyRef.current = true
     stopCamera()
     setScanning(true)
     setIsError(false)
     setMessage(undefined)
-    const result = await captureAndDecodeScreenQr()
-    setScanning(false)
-    if (result.status === 'decoded') {
-      handleDecodedText(result.data)
-      return
+    try {
+      const result = await captureAndDecodeScreenQr()
+      if (result.status === 'decoded') {
+        handleDecodedText(result.data)
+        return
+      }
+      if (result.status === 'cancelled') return
+      setIsError(true)
+      setMessage(t(result.status === 'unsupported' ? 'qrScreenUnsupported' : 'qrNotFound'))
+    } catch {
+      setIsError(true)
+      setMessage(t('qrNotFound'))
+    } finally {
+      busyRef.current = false
+      setScanning(false)
     }
-    if (result.status === 'cancelled') return
-    setIsError(true)
-    setMessage(t(result.status === 'unsupported' ? 'qrScreenUnsupported' : 'qrNotFound'))
   }
 
   async function startCamera() {
@@ -113,29 +134,40 @@ export function QrScannerDialog({
     }
     setIsError(false)
     setMessage(undefined)
+    const attempt = ++cameraAttempt.current
+    setCameraPending(true)
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' } },
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 } },
         audio: false,
       })
+      if (attempt !== cameraAttempt.current) {
+        for (const track of stream.getTracks()) track.stop()
+        return
+      }
       streamRef.current = stream
       setCameraActive(true)
-      window.requestAnimationFrame(() => {
+      const attachCamera = () => {
+        if (streamRef.current !== stream) return
         const video = videoRef.current
-        if (!video) return
+        if (!video) {
+          rafRef.current = window.requestAnimationFrame(attachCamera)
+          return
+        }
         video.srcObject = stream
         void video.play().catch(() => {})
         const canvas = document.createElement('canvas')
         const ctx = canvas.getContext('2d', { willReadFrequently: true })
         let lastCheck = 0
-        const loop = (time: number) => {
-          if (!streamRef.current) return
+        const loop = async (time: number) => {
+          if (streamRef.current !== stream) return
           if (time - lastCheck > 220 && video.readyState >= 2 && video.videoWidth > 0 && ctx) {
             lastCheck = time
             canvas.width = video.videoWidth
             canvas.height = video.videoHeight
             ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
-            const hit = decodeQrFromCanvas(canvas)
+            const hit = await decodeQrFromCanvas(canvas, false).catch(() => null)
+            if (streamRef.current !== stream) return
             if (hit) {
               handleDecodedText(hit)
               return
@@ -144,10 +176,14 @@ export function QrScannerDialog({
           rafRef.current = window.requestAnimationFrame(loop)
         }
         rafRef.current = window.requestAnimationFrame(loop)
-      })
+      }
+      rafRef.current = window.requestAnimationFrame(attachCamera)
     } catch {
+      if (attempt !== cameraAttempt.current) return
       setIsError(true)
       setMessage(t('qrCameraUnsupported'))
+    } finally {
+      if (attempt === cameraAttempt.current) setCameraPending(false)
     }
   }
 
@@ -160,27 +196,27 @@ export function QrScannerDialog({
 
   return <Modal title={t('scanQr')} onClose={() => { stopCamera(); onClose() }}>
     <div className="qr-scanner">
-      <div className="qr-actions">
-        <button type="button" className="qr-action-tile" disabled={scanning} onClick={() => void scanScreen()}>
+      <div className={'qr-actions' + (isAndroid ? ' qr-actions-android' : '')}>
+        {!isAndroid && <button type="button" className="qr-action-tile" disabled={scanning} onClick={() => void scanScreen()}>
           <Monitor size={20} strokeWidth={1.8} />
           <div>
             <strong>{t('scanScreenQr')}</strong>
             <span>Ctrl+S</span>
           </div>
-        </button>
+        </button>}
         <button type="button" className="qr-action-tile" disabled={scanning} onClick={() => fileRef.current?.click()}>
           <ImageUp size={20} strokeWidth={1.8} />
           <div>
             <strong>{t('scanImageQr')}</strong>
-            <span>PNG / JPG / WebP</span>
+            {!isAndroid && <span>PNG / JPG / WebP</span>}
           </div>
         </button>
-        <button type="button" className="qr-action-tile" disabled={scanning}
+        <button type="button" className="qr-action-tile" disabled={scanning || cameraPending}
           onClick={() => cameraActive ? stopCamera() : void startCamera()}>
           {cameraActive ? <Square size={18} strokeWidth={1.8} /> : <Camera size={20} strokeWidth={1.8} />}
           <div>
             <strong>{t(cameraActive ? 'stopCamera' : 'scanCameraQr')}</strong>
-            <span>{t(cameraActive ? 'running' : 'cameraHint')}</span>
+            {!isAndroid && <span>{t(cameraActive ? 'running' : 'cameraHint')}</span>}
           </div>
         </button>
       </div>
@@ -201,6 +237,8 @@ export function QrScannerDialog({
         <div className="qr-camera-frame">
           <video ref={videoRef} muted playsInline autoPlay />
         </div>
+      ) : isAndroid ? (
+        scanning && <p role="status" className="muted">{t('qrScanning')}</p>
       ) : (
         <div
           className={'qr-dropzone' + (dragging ? ' dragging' : '')}

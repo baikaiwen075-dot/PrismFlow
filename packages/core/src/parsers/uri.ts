@@ -26,24 +26,47 @@ function readObject(value: string): Record<string, unknown> | undefined {
   return undefined;
 }
 
-function parseVmessJson(encoded: string, rawUri: string, name: string | undefined, groupId?: string): ProxyNode | null {
-  const decoded = decodeBase64(decodeURIComponent(encoded));
-  const json = decoded && readObject(decoded);
+function parseVmessJson(
+  encoded: string, rawUri: string, name: string | undefined, options: URLSearchParams, groupId?: string,
+): ProxyNode | null {
+  const payload = encoded.replace(/\s+/g, '');
+  const decoded = decodeBase64(payload) ?? decodeBase64(decodeURIComponent(payload).replace(/\s+/g, ''));
+  if (!decoded) return null;
+  if (!decoded.trimStart().startsWith('{')) {
+    const authority = parseAuthority(decoded.trim());
+    const [security, uuid] = splitOnce(authority?.auth ?? '', ':');
+    if (!authority || !security || !uuid?.trim()) return null;
+    const obfs = queryValue(options, 'obfs')?.toLowerCase();
+    if (obfs && !queryValue(options, 'type', 'network', 'net')) {
+      options.set('type', obfs === 'websocket' ? 'ws' : obfs === 'http' ? 'tcp' : obfs);
+    }
+    return {
+      ...nodeFields(authority.endpoint, name || queryValue(options, 'remarks'), groupId, rawUri),
+      protocol: 'vmess', uuid: uuid.trim(), security,
+      alterId: numberField(queryValue(options, 'alterId', 'aid'), true),
+      transportHeaderType: obfs === 'http' ? 'http' : undefined,
+      tls: readTls(options), transport: readTransport(options),
+    };
+  }
+  const json = readObject(decoded);
   if (!json) return null;
 
-  const uuid = stringField(json.id);
-  const server = stringField(json.add);
+  const uuid = stringField(json.id)?.trim();
+  const server = stringField(json.add)?.trim();
   const port = scalarField(json.port);
-  const endpoint = server && port !== undefined ? normalizeEndpoint(server, port) : undefined;
+  const endpoint = server && port !== undefined ? normalizeEndpoint(server, typeof port === 'string' ? port.trim() : port) : undefined;
   if (!uuid || !endpoint) return null;
 
   const query = new URLSearchParams();
-  const options = {
-    tls: json.tls, sni: json.sni, alpn: json.alpn, fp: json.fp, insecure: json.insecure,
-    disable_sni: json.disable_sni, pbk: json.pbk, sid: json.sid, type: json.net, host: json.host,
-    headers: typeof json.headers === 'object' ? JSON.stringify(json.headers) : json.headers,
+  const fields = {
+    tls: json.tls, sni: json.sni, alpn: Array.isArray(json.alpn) ? json.alpn.filter((item) => typeof item === 'string').join(',') : json.alpn,
+    fp: json.fp, insecure: json.insecure, allowInsecure: json.allowInsecure,
+    'skip-cert-verify': json['skip-cert-verify'], skip_cert_verify: json.skip_cert_verify, verify_cert: json.verify_cert,
+    disable_sni: json.disable_sni, pbk: json.pbk, sid: json.sid, type: typeof json.net === 'string' ? json.net.trim() || 'tcp' : undefined,
+    host: json.host,
+    headers: json.headers && typeof json.headers === 'object' ? JSON.stringify(json.headers) : json.headers,
   };
-  for (const [key, value] of Object.entries(options)) {
+  for (const [key, value] of Object.entries(fields)) {
     if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
       query.set(key, String(value));
     }
@@ -56,8 +79,8 @@ function parseVmessJson(encoded: string, rawUri: string, name: string | undefine
     ...nodeFields(endpoint, name || stringField(json.ps), groupId, rawUri),
     protocol: 'vmess',
     uuid,
-    alterId: numberField(scalarField(json.aid), true),
-    security: stringField(json.scy),
+    alterId: numberField(scalarField(json.aid) ?? scalarField(json.alterId), true),
+    security: stringField(json.scy) ?? stringField(json.security),
     transportHeaderType: stringField(json.type),
     tls: readTls(query),
     transport: readTransport(query),
@@ -116,7 +139,7 @@ function parseShareLink(uri: string, scheme: string, payload: string, groupId?: 
   const query = parseQuery(parameters ?? '');
   const name = fragment === undefined ? undefined : decodeURIComponent(fragment);
   if (scheme === 'ss') return parseSs(location, query, name, uri, groupId);
-  if (scheme === 'vmess' && !location.includes('@')) return parseVmessJson(location, uri, name, groupId);
+  if (scheme === 'vmess' && !location.includes('@')) return parseVmessJson(location, uri, name, query, groupId);
 
   const defaults: Record<string, number> = { http: 80, https: 443, hy2: 443, hysteria2: 443, trojan: 443, tuic: 443 };
   const isSocks = scheme.startsWith('socks');
@@ -217,9 +240,10 @@ function parseShareLink(uri: string, scheme: string, payload: string, groupId?: 
 
 function readUri(raw: string, groupId?: string): { node: ProxyNode } | { node: null; reason: string } {
   const uri = raw.trim();
-  const match = /^([a-z][\w+.-]*):\/\/(.*)$/i.exec(uri);
+  const match = /^([a-z][\w+.-]*):\/\/([\s\S]*)$/i.exec(uri);
   if (!match) return { node: null, reason: 'Expected a share link' };
   const scheme = match[1].toLowerCase();
+  if (scheme !== 'vmess' && /[\r\n]/.test(match[2])) return { node: null, reason: 'Expected a share link' };
   if (!schemes.has(scheme)) return { node: null, reason: 'Unsupported proxy protocol' };
   try {
     const node = parseShareLink(uri, scheme, match[2], groupId);

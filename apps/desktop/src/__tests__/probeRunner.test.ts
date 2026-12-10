@@ -88,13 +88,48 @@ describe('ProbeRunner', () => {
       ...createDefaultSettings(), delayTestUrl, delayTestConcurrency: 2,
     }, (event) => updates.push(event));
     expect(peak).toBe(2);
-    expect(urls).toEqual(Array(5).fill(delayTestUrl));
+    expect(urls).toEqual(Array(10).fill(delayTestUrl));
     result.forEach((entry) => {
       expect(entry.kind).toBe('realDelay');
       expect(entry.kind === 'realDelay' && entry.latencyMs).toBeGreaterThanOrEqual(30);
     });
     expect(updates.map(({ completed }) => completed)).toEqual([1, 2, 3, 4, 5]);
     expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it.each([204, 503])('reuses the warm socket and handles the measured HTTP %s response', async (status) => {
+    const sockets: unknown[] = [];
+    const { runner } = proxyStub(async (req, res) => {
+      sockets.push(req.socket);
+      if (sockets.length === 1) {
+        await sleep(250);
+        res.writeHead(200).end('warm-up body');
+      } else {
+        res.writeHead(status).end();
+      }
+    });
+    const [result] = await runner.testRealDelay(synthetic(1), createDefaultSettings());
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1]).toBe(sockets[0]);
+    expect(result).toMatchObject({ kind: 'realDelay', latencyMs: expect.any(Number) });
+    if (result.kind !== 'realDelay') throw new Error('Expected real delay');
+    if (status === 204) expect(result.latencyMs).toBeLessThan(200);
+    else expect(result.latencyMs).toBeGreaterThanOrEqual(230);
+  });
+
+  it('skips TCP sockets for all UDP-only nodes', async () => {
+    const socket = vi.fn((connection) => connection.destroy());
+    const port = await listen(createServer(socket));
+    const runner = new ProbeRunner(vi.fn());
+    const nodes = [
+      { ...node('hy2', port), protocol: 'hysteria2', password: 'mock' },
+      { ...node('tuic', port), protocol: 'tuic', uuid: 'mock', password: 'mock' },
+      { ...node('wg', port), protocol: 'wireguard', privateKey: 'mock', peerPublicKey: 'mock', localAddress: [] },
+    ] satisfies ProxyNode[];
+    expect(await runner.testTcping(nodes, 500, 2)).toEqual(nodes.map(({ id }) => ({
+      nodeId: id, kind: 'tcping', latencyMs: 0, unsupported: true,
+    })));
+    expect(socket).not.toHaveBeenCalled();
   });
 
   it('uses CONNECT for HTTPS and attempts TLS through the established tunnel', async () => {

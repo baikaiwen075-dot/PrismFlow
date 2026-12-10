@@ -6,63 +6,59 @@ export type ScreenScanResult =
   | { status: 'cancelled' }
   | { status: 'unsupported' }
 
-function tryRegion(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-): string | null {
-  const rx = Math.max(0, Math.floor(x))
-  const ry = Math.max(0, Math.floor(y))
-  const rw = Math.floor(Math.min(w, ctx.canvas.width - rx))
-  const rh = Math.floor(Math.min(h, ctx.canvas.height - ry))
-  if (rw < 32 || rh < 32) return null
-  const imageData = ctx.getImageData(rx, ry, rw, rh)
-  const hit = jsQR(imageData.data, rw, rh, { inversionAttempts: 'attemptBoth' })
-  return hit?.data?.trim() || null
+const maxSide = 1280
+type QrSource = HTMLCanvasElement | HTMLImageElement | ImageBitmap
+
+function bounded<T>(ms: number, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController()
+  const timeout = window.setTimeout(() => controller.abort(new Error('qr_timeout')), ms)
+  const timedOut = new Promise<never>((_, reject) => {
+    controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true })
+  })
+  return Promise.race([timedOut, work(controller.signal)]).finally(() => window.clearTimeout(timeout))
 }
 
-/**
- * Multi-pass QR decoder designed for both cropped images and full high-DPI desktop screenshots.
- * Pass 1: full image (downscaled if huge); Pass 2: original resolution; Pass 3: overlapping 2x2 & 3x3 tiles.
- */
-export function decodeQrFromCanvas(canvas: HTMLCanvasElement): string | null {
-  const ctx = canvas.getContext('2d', { willReadFrequently: true })
-  if (!ctx || canvas.width < 16 || canvas.height < 16) return null
-
-  const maxDim = Math.max(canvas.width, canvas.height)
-  if (maxDim > 1400) {
-    const scale = 1280 / maxDim
-    const scaled = document.createElement('canvas')
-    scaled.width = Math.max(16, Math.round(canvas.width * scale))
-    scaled.height = Math.max(16, Math.round(canvas.height * scale))
-    const sctx = scaled.getContext('2d', { willReadFrequently: true })
-    if (sctx) {
-      sctx.drawImage(canvas, 0, 0, scaled.width, scaled.height)
-      const hit = tryRegion(sctx, 0, 0, scaled.width, scaled.height)
-      if (hit) return hit
+async function decode(source: QrSource, width: number, height: number, signal: AbortSignal, tiled = true): Promise<string | null> {
+  signal.throwIfAborted()
+  const { BarcodeDetector } = globalThis as typeof globalThis & {
+    BarcodeDetector?: new (options: { formats: string[] }) => {
+      detect(source: QrSource): Promise<Array<{ rawValue: string }>>
     }
   }
+  if (BarcodeDetector) {
+    const hits = await bounded(600, async () => new BarcodeDetector({ formats: ['qr_code'] }).detect(source)).catch(() => [])
+    const hit = hits.find(({ rawValue }) => rawValue.trim())?.rawValue.trim()
+    if (hit) return hit
+  }
 
-  const fullHit = tryRegion(ctx, 0, 0, canvas.width, canvas.height)
-  if (fullHit) return fullHit
+  const canvas = document.createElement('canvas')
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
+  if (!ctx || width < 16 || height < 16) return null
 
-  // Overlapping grid search catches small QR codes placed in corners/dialogs on wide monitors.
-  for (const grid of [2, 3]) {
-    const stepX = canvas.width / grid
-    const stepY = canvas.height / grid
-    const overlapX = stepX * 0.25
-    const overlapY = stepY * 0.25
+  const scan = (x: number, y: number, w: number, h: number) => {
+    const scale = Math.min(1, maxSide / Math.max(w, h))
+    canvas.width = Math.max(1, Math.round(w * scale))
+    canvas.height = Math.max(1, Math.round(h * scale))
+    if (canvas.width < 32 || canvas.height < 32) return null
+    ctx.drawImage(source, x, y, w, h, 0, 0, canvas.width, canvas.height)
+    const image = ctx.getImageData(0, 0, canvas.width, canvas.height)
+    const hit = jsQR(image.data, image.width, image.height, { inversionAttempts: 'attemptBoth' })
+    return hit?.data?.trim() || null
+  }
+
+  for (const grid of tiled ? [1, 2, 3] : [1]) {
+    const stepX = width / grid
+    const stepY = height / grid
+    const overlap = grid === 1 ? 0 : 0.25
     for (let row = 0; row < grid; row++) {
       for (let col = 0; col < grid; col++) {
-        const hit = tryRegion(
-          ctx,
-          col * stepX - overlapX,
-          row * stepY - overlapY,
-          stepX + overlapX * 2,
-          stepY + overlapY * 2,
-        )
+        await new Promise((resolve) => window.setTimeout(resolve, 0))
+        signal.throwIfAborted()
+        const x = Math.max(0, (col - overlap) * stepX)
+        const y = Math.max(0, (row - overlap) * stepY)
+        const right = Math.min(width, (col + 1 + overlap) * stepX)
+        const bottom = Math.min(height, (row + 1 + overlap) * stepY)
+        const hit = scan(x, y, right - x, bottom - y)
         if (hit) return hit
       }
     }
@@ -70,38 +66,56 @@ export function decodeQrFromCanvas(canvas: HTMLCanvasElement): string | null {
   return null
 }
 
-export async function decodeQrFromImageBlob(blob: Blob): Promise<string | null> {
-  const canvas = document.createElement('canvas')
-  const ctx = canvas.getContext('2d', { willReadFrequently: true })
-  if (!ctx) return null
+export function decodeQrFromCanvas(canvas: HTMLCanvasElement, tiled = true): Promise<string | null> {
+  return bounded(8000, (signal) => decode(canvas, canvas.width, canvas.height, signal, tiled))
+}
 
-  if (typeof createImageBitmap === 'function') {
-    const bitmap = await createImageBitmap(blob)
-    try {
-      canvas.width = bitmap.width
-      canvas.height = bitmap.height
-      ctx.drawImage(bitmap, 0, 0)
-      return decodeQrFromCanvas(canvas)
-    } finally {
-      bitmap.close()
+function readImage(blob: Blob, signal: AbortSignal): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted()
+    const reader = new FileReader()
+    const img = new Image()
+    const fail = () => {
+      signal.removeEventListener('abort', abort)
+      reject(new Error('image_load_failed'))
     }
-  }
+    const abort = () => {
+      if (reader.readyState === FileReader.LOADING) reader.abort()
+      img.removeAttribute('src')
+      fail()
+    }
+    reader.onerror = img.onerror = fail
+    reader.onload = () => { img.src = String(reader.result) }
+    img.onload = () => {
+      signal.removeEventListener('abort', abort)
+      resolve(img)
+    }
+    signal.addEventListener('abort', abort, { once: true })
+    reader.readAsDataURL(blob)
+  })
+}
 
-  const url = URL.createObjectURL(blob)
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image()
-      el.onload = () => resolve(el)
-      el.onerror = () => reject(new Error('image_load_failed'))
-      el.src = url
-    })
-    canvas.width = img.naturalWidth || img.width
-    canvas.height = img.naturalHeight || img.height
-    ctx.drawImage(img, 0, 0)
-    return decodeQrFromCanvas(canvas)
-  } finally {
-    URL.revokeObjectURL(url)
-  }
+export function decodeQrFromImageBlob(blob: Blob): Promise<string | null> {
+  return bounded(8000, async (signal) => {
+    const bitmap = typeof createImageBitmap === 'function'
+      ? await bounded(1200, async (bitmapSignal) => {
+        const image = await createImageBitmap(blob)
+        if (bitmapSignal.aborted) {
+          image.close()
+          bitmapSignal.throwIfAborted()
+        }
+        return image
+      }).catch(() => undefined)
+      : undefined
+
+    if (bitmap) {
+      try { return await decode(bitmap, bitmap.width, bitmap.height, signal) }
+      finally { bitmap.close() }
+    }
+
+    const img = await readImage(blob, signal)
+    return decode(img, img.naturalWidth, img.naturalHeight, signal)
+  })
 }
 
 export async function captureAndDecodeScreenQr(): Promise<ScreenScanResult> {
@@ -150,7 +164,7 @@ export async function captureAndDecodeScreenQr(): Promise<ScreenScanResult> {
     if (!ctx) return { status: 'not_found' }
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
 
-    const data = decodeQrFromCanvas(canvas)
+    const data = await decodeQrFromCanvas(canvas)
     return data ? { status: 'decoded', data } : { status: 'not_found' }
   } catch {
     return { status: 'not_found' }

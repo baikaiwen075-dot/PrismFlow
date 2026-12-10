@@ -15,7 +15,7 @@ import { CoreProcessManager, probeSchema, type LogListener } from './services/co
 import { createProbeRunner } from './services/probeRunner';
 import { StateStore } from './services/stateStore';
 import { fetchSubscription } from './services/subscriptionFetcher';
-import { TrayManager } from './services/trayManager';
+import { resolveTrayColorState, TrayManager } from './services/trayManager';
 import { checkAppUpdate } from './services/updateChecker';
 import { WindowsSystemProxy } from './services/windowsSystemProxy';
 
@@ -78,6 +78,8 @@ async function runDesktop(): Promise<void> {
 
   function refreshTray(): void {
     const status = core.getCoreStatus();
+    const colorState = resolveTrayColorState(status.running, activeSystemProxy, activeTun);
+    if (windows && tray && window && !window.isDestroyed()) window.setIcon(tray.getWindowIcon(colorState));
     tray?.update(
       status,
       saved.settings.routingMode,
@@ -276,6 +278,7 @@ async function runDesktop(): Promise<void> {
   window = new BrowserWindow({
     width: 1200, height: 820, minWidth: 360, minHeight: 480,
     autoHideMenuBar: true,
+    icon: join(__dirname, 'icon-idle.png'),
     backgroundColor: '#efeff4',
     webPreferences: {
       preload: join(__dirname, 'preload.cjs'),

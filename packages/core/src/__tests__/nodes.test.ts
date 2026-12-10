@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { createDefaultRules, createDefaultSettings, createInitialState, formatBytes, formatSpeed, MANUAL_GROUP_ID } from '../defaults.js';
+import { createDefaultRules, createDefaultSettings, createInitialState, DEFAULT_UPDATE_REPO, formatBytes, formatSpeed, MANUAL_GROUP_ID, normalizePersistedState } from '../defaults.js';
 import type { ProxyNode } from '../types.js';
-import { deduplicateNodes, filterNodes, removeInvalidNodes, sortNodes } from '../utils/nodes.js';
+import { deduplicateNodes, filterNodes, isUdpOnlyProtocol, removeInvalidNodes, sortNodes } from '../utils/nodes.js';
 
 type VlessNode = Extract<ProxyNode, { protocol: 'vless' }>;
 
@@ -128,7 +128,32 @@ describe('sortNodes and removeInvalidNodes', () => {
   });
 });
 
+describe('UDP-only node metrics', () => {
+  const hysteria: ProxyNode = { ...node('hy2'), protocol: 'hysteria2', password: 'mock', metrics: { tcpingMs: -1 } };
+
+  it('retains UDP-only nodes until real delay fails', () => {
+    expect((['hysteria2', 'tuic', 'wireguard'] as const).every(isUdpOnlyProtocol)).toBe(true);
+    expect(isUdpOnlyProtocol('vless')).toBe(false);
+    expect(removeInvalidNodes([hysteria, { ...hysteria, metrics: { realDelayMs: -1 } }])).toEqual([hysteria]);
+  });
+
+  it('clears obsolete TCPing results when loading saved state', () => {
+    const saved = { ...createInitialState(), nodes: [{ ...hysteria, metrics: { tcpingMs: -1, realDelayMs: 80 } }] };
+    expect(normalizePersistedState(saved).nodes[0].metrics).toEqual({ tcpingMs: null, realDelayMs: 80 });
+  });
+});
+
 describe('core defaults', () => {
+  it('fills missing and blank update repos and keeps custom repos and HTTPS probe URLs', () => {
+    const state = createInitialState();
+    expect(state.settings.delayTestUrl).toBe('http://www.gstatic.com/generate_204');
+    for (const updateRepo of [undefined, '', '   ']) {
+      expect(normalizePersistedState({ ...state, settings: { updateRepo } }).settings.updateRepo).toBe(DEFAULT_UPDATE_REPO);
+    }
+    const settings = { updateRepo: 'owner/custom', delayTestUrl: 'https://example.com/204' };
+    expect(normalizePersistedState({ ...state, settings }).settings).toMatchObject(settings);
+  });
+
   it('creates fresh settings and initial state with a manual group and no credentials', () => {
     const state = createInitialState();
     expect(state).toMatchObject({

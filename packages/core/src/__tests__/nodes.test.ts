@@ -1,0 +1,167 @@
+import { describe, expect, it } from 'vitest';
+import { createDefaultRules, createDefaultSettings, createInitialState, formatBytes, formatSpeed, MANUAL_GROUP_ID } from '../defaults.js';
+import type { ProxyNode } from '../types.js';
+import { deduplicateNodes, filterNodes, removeInvalidNodes, sortNodes } from '../utils/nodes.js';
+
+type VlessNode = Extract<ProxyNode, { protocol: 'vless' }>;
+
+function node(id: string, fields: Partial<VlessNode> = {}): VlessNode {
+  return {
+    id,
+    name: id,
+    protocol: 'vless',
+    uuid: '00000000-0000-4000-8000-000000000001',
+    server: 'example.com',
+    port: 443,
+    groupId: MANUAL_GROUP_ID,
+    createdAt: 1,
+    updatedAt: 1,
+    ...fields,
+  };
+}
+
+describe('deduplicateNodes', () => {
+  it('prefers successful tests and then faster latency over recency', () => {
+    const older = node('older', { metrics: { realDelayMs: 25 } });
+    const recent = node('recent', { server: 'EXAMPLE.COM', updatedAt: 10, metrics: { realDelayMs: 45 } });
+    const failed = node('failed', { metrics: { realDelayMs: -1 }, updatedAt: 11 });
+
+    expect(deduplicateNodes([failed, recent, older])).toEqual([older]);
+  });
+
+  it('uses the newest entry when test quality is tied and preserves endpoint order', () => {
+    const older = node('older', { metrics: { tcpingMs: null } });
+    const newer = node('newer', { updatedAt: 2 });
+    const other = node('other', { port: 8443 });
+    expect(deduplicateNodes([older, other, newer])).toEqual([newer, other]);
+  });
+
+  it('preserves distinct credentials, transport paths, and TLS settings on one endpoint', () => {
+    const nodes = [
+      node('base'),
+      node('account', { uuid: '00000000-0000-4000-8000-000000000002' }),
+      node('ws', { transport: { type: 'ws', path: '/node' } }),
+      node('other-ws', { transport: { type: 'ws', path: '/other' } }),
+      node('tls', { tls: { enabled: true, serverName: 'sni.example.com' } }),
+    ];
+    expect(deduplicateNodes(nodes)).toEqual(nodes);
+  });
+
+  it('normalizes omitted defaults and ignores header insertion order', () => {
+    const earlier = node('earlier', {
+      transport: { type: 'ws', headers: { Origin: 'https://example.com', Test: 'fixture' } },
+    });
+    const later = node('later', {
+      encryption: 'none',
+      tls: { enabled: false },
+      transport: { type: 'ws', headers: { Test: 'fixture', Origin: 'https://example.com' } },
+      createdAt: 2,
+    });
+    expect(deduplicateNodes([earlier, later])).toEqual([later]);
+  });
+
+  it('deduplicates equivalent WebSocket host fields and headers', () => {
+    const share = node('share', { transport: { type: 'ws', host: 'front.example.com' } });
+    const subscription = node('subscription', {
+      updatedAt: 2,
+      transport: { type: 'ws', headers: { Host: 'front.example.com' } },
+    });
+    expect(deduplicateNodes([share, subscription])).toEqual([subscription]);
+  });
+});
+
+describe('filterNodes', () => {
+  const city = node('city', { name: 'Alpha City', server: 'city.example.com' });
+  const cloud = node('cloud', { name: 'Alpha Cloud', server: 'cloud.example.com' });
+  const group = node('group', { name: 'Beta Cloud', groupId: 'subscription' });
+  const socks: ProxyNode = { ...group, id: 'socks', name: 'Beta SOCKS', protocol: 'socks' };
+  const nodes = [city, cloud, group, socks];
+
+  it('combines case-insensitive search, group, and protocol filters', () => {
+    expect(filterNodes(nodes, { query: ' CLOUD.EXAMPLE.COM:443 ', groupId: MANUAL_GROUP_ID, protocol: 'vless' })).toEqual([cloud]);
+    expect(filterNodes(nodes, { groupId: 'subscription', protocol: 'socks' })).toEqual([socks]);
+    expect(filterNodes(nodes, { query: 'no match' })).toEqual([]);
+  });
+
+  it('combines include and exclude regex and ignores invalid expressions', () => {
+    expect(filterNodes(nodes, { includeRegex: '^Alpha', excludeRegex: /city/i })).toEqual([cloud]);
+    expect(filterNodes(nodes, { includeRegex: '[', excludeRegex: '(' })).toEqual(nodes);
+  });
+
+  it('matches global expressions independently for each name', () => {
+    const pattern = /^Alpha/g;
+    expect(filterNodes(nodes, { includeRegex: pattern })).toEqual([city, cloud]);
+    expect(pattern.lastIndex).toBe(0);
+  });
+});
+
+describe('sortNodes and removeInvalidNodes', () => {
+  const slow = node('slow', { metrics: { tcpingMs: 100, realDelayMs: 200, speedMbps: 8 } });
+  const fast = node('fast', { metrics: { tcpingMs: 5, realDelayMs: 15, speedMbps: 60 }, createdAt: 2 });
+  const failed = node('failed', { metrics: { tcpingMs: -1, realDelayMs: -1, speedMbps: -1 } });
+  const untested = node('untested', { metrics: { realDelayMs: null, speedMbps: null } });
+  const nodes = [failed, slow, untested, fast];
+
+  it.each(['tcping', 'realDelay'] as const)('puts missing and failed %s results last in both directions', (key) => {
+    expect(sortNodes(nodes, key)).toEqual([fast, slow, failed, untested]);
+    expect(sortNodes(nodes, key, 'desc')).toEqual([slow, fast, failed, untested]);
+  });
+
+  it('sorts measured speed in both directions with failed and missing results last', () => {
+    expect(sortNodes(nodes, 'speed')).toEqual([slow, fast, failed, untested]);
+    expect(sortNodes(nodes, 'speed', 'desc')).toEqual([fast, slow, failed, untested]);
+    expect(nodes).toEqual([failed, slow, untested, fast]);
+  });
+
+  it('sorts names, protocols, and creation times', () => {
+    const http: ProxyNode = { ...failed, protocol: 'http' };
+    expect(sortNodes([slow, fast], 'name')).toEqual([fast, slow]);
+    expect(sortNodes([slow, http], 'protocol')).toEqual([http, slow]);
+    expect(sortNodes(nodes, 'createdAt', 'desc')).toEqual([fast, failed, slow, untested]);
+  });
+
+  it('removes either failed latency test and keeps speed-only failures and untested nodes', () => {
+    const badTcp = node('bad-tcp', { metrics: { tcpingMs: -1, realDelayMs: 30 } });
+    const badDelay = node('bad-delay', { metrics: { tcpingMs: 1, realDelayMs: -1 } });
+    const badSpeed = node('bad-speed', { metrics: { speedMbps: -1 } });
+    expect(removeInvalidNodes([...nodes, badTcp, badDelay, badSpeed])).toEqual([slow, untested, fast, badSpeed]);
+  });
+});
+
+describe('core defaults', () => {
+  it('creates fresh settings and initial state with a manual group and no credentials', () => {
+    const state = createInitialState();
+    expect(state).toMatchObject({
+      nodes: [],
+      groups: [{ id: MANUAL_GROUP_ID }],
+      activeNodeId: null,
+      rules: [],
+      settings: {
+        mixedPort: 10808,
+        clashApiPort: 19090,
+        allowLan: false,
+        tunEnabled: false,
+        tunMtu: 9000,
+        delayTestTimeoutMs: 5000,
+        delayTestConcurrency: 8,
+        speedTestTimeoutMs: 15000,
+        speedTestConcurrency: 2,
+        language: 'zh-CN',
+      },
+    });
+    expect(state.settings).toEqual(createDefaultSettings());
+    expect(state.settings).not.toHaveProperty('webdavSync.password');
+    expect(createDefaultRules()).not.toBe(state.rules);
+    state.settings.perAppProxy.packages.push('example.fixture');
+    expect(createInitialState().settings.perAppProxy.packages).toEqual([]);
+  });
+
+  it('formats bytes and speeds and handles missing measurements represented by non-finite or negative values', () => {
+    expect(formatBytes(512)).toBe('512 B');
+    expect(formatBytes(1024)).toBe('1.00 KB');
+    expect(formatBytes(1536)).toBe('1.50 KB');
+    expect(formatSpeed(2 * 1024 * 1024)).toBe('2.00 MB/s');
+    expect(formatBytes(Number.NaN)).toBe('0 B');
+    expect(formatSpeed(-1)).toBe('0 B/s');
+  });
+});

@@ -1,0 +1,321 @@
+import type {
+  CoreEngineAdapter, ProbeBatchConfigOptions, ProbeBatchConfigResult, RoutingRule,
+  ProxyNode, RouteTarget, SingBoxConfigOptions,
+} from '../types.js';
+import { applyRuleSetMirror, isValidHttpsUrl } from '../utils/semver.js';
+import { buildDnsConfig, LAN_DOMAINS } from './dns.js';
+import { buildOutboundFromNode, buildWireGuardEndpoint, isUsableSecondaryNode } from './outbound.js';
+
+export { buildOutboundFromNode } from './outbound.js';
+
+const LOOPBACK = '127.0.0.1';
+const TUN_TAG = 'tun-in';
+const CHINA_RULE_SETS = [
+  'https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs',
+  'https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs',
+];
+const AD_RULE_SETS = [
+  'https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs',
+];
+
+function routeTo(outbound: string): { action: 'route'; outbound: string } {
+  return { action: 'route', outbound };
+}
+
+function block(modern: boolean): Record<string, unknown> {
+  return modern ? { action: 'reject' } : routeTo('block');
+}
+
+function mixedInbound(tag: string, port: number, listen = LOOPBACK): Record<string, unknown> {
+  return { type: 'mixed', tag, listen, listen_port: port };
+}
+
+function isPort(port: number): boolean {
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+function compileRule(
+  rule: RoutingRule,
+  modern: boolean,
+  platform: SingBoxConfigOptions['platform'],
+): Record<string, unknown> | undefined {
+  const values = [...new Set(rule.values.map((value) => value.trim()).filter(Boolean))];
+  if (!values.length) return undefined;
+  const action = rule.action === 'block' ? block(modern) : routeTo(rule.action);
+  if (rule.matchType === 'port') {
+    const ports = values.filter((value) => /^\d+$/.test(value)).map(Number).filter(isPort);
+    const ranges = values.flatMap((value) => {
+      const match = /^(\d+)\s*[-:]\s*(\d+)$/.exec(value);
+      if (!match) return [];
+      const start = Number(match[1]);
+      const end = Number(match[2]);
+      return isPort(start) && isPort(end) && start <= end ? [`${start}:${end}`] : [];
+    });
+    if (!ports.length && !ranges.length) return undefined;
+    return { ...(ports.length ? { port: ports } : {}), ...(ranges.length ? { port_range: ranges } : {}), ...action };
+  }
+  const field = rule.matchType === 'process_name' && platform === 'android' ? 'package_name' : rule.matchType;
+  return { [field]: values, ...action };
+}
+
+function createRouteTargets(
+  { node, settings, nodes = [], groups, schema }: SingBoxConfigOptions,
+  outbounds: Array<Record<string, unknown>>,
+  endpoints: Array<Record<string, unknown>>,
+) {
+  const modern = schema === 'modern';
+  function addNode(candidate: ProxyNode, tag: string) {
+    if (candidate.protocol === 'wireguard' && (modern || candidate.persistentKeepaliveInterval)) {
+      endpoints.push(buildWireGuardEndpoint(candidate, tag));
+    } else {
+      const outbound = buildOutboundFromNode(candidate, tag);
+      if (!outbound) throw new Error('Unsupported proxy protocol');
+      outbounds.push(outbound);
+    }
+  }
+  addNode(node, 'proxy');
+  const candidates = new Map<string, { node: ProxyNode; tag: string }>();
+  nodes.forEach((candidate, index) => {
+    if (typeof candidate?.id === 'string' && candidate.id && !candidates.has(candidate.id)) {
+      candidates.set(candidate.id, candidate.id === node.id
+        ? { node, tag: 'proxy' } : { node: candidate, tag: `node-${index + 1}` });
+    }
+  });
+  if (!candidates.has(node.id)) candidates.set(node.id, { node, tag: 'proxy' });
+  const compiled = new Map<string, string | undefined>([[node.id, 'proxy']]);
+  const groupTags = new Map<string, string>();
+  const usedGroupTags = new Set<string>();
+  const groupIds = groups && new Set(groups.map((group) => group?.id));
+
+  function nodeTag(id: string): string | undefined {
+    if (!compiled.has(id)) {
+      const candidate = candidates.get(id);
+      let tag: string | undefined;
+      if (candidate) {
+        try {
+          if (isUsableSecondaryNode(candidate.node)) {
+            addNode(candidate.node, candidate.tag);
+            tag = candidate.tag;
+          }
+        } catch {
+          // An unusable secondary node should not prevent the active node from starting.
+        }
+      }
+      compiled.set(id, tag);
+    }
+    return compiled.get(id);
+  }
+
+  function groupTag(id: string, strategy?: 'urltest' | 'first'): string | undefined {
+    if (groupIds && !groupIds.has(id)) return undefined;
+    const existing = groupTags.get(id);
+    if (strategy !== 'first' && existing) return existing;
+    const members: string[] = [];
+    for (const [candidateId, candidate] of candidates) {
+      if (candidate.node.groupId !== id) continue;
+      const tag = nodeTag(candidateId);
+      if (!tag) continue;
+      if (strategy === 'first') return tag;
+      members.push(tag);
+    }
+    if (members.length < 2) return members[0];
+    const base = `group-${id.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 80)}`;
+    let tag = base;
+    for (let suffix = 2; usedGroupTags.has(tag); suffix++) tag = `${base}-${suffix}`;
+    outbounds.push({
+      type: 'urltest', tag, outbounds: members, url: settings.delayTestUrl,
+      interval: settings.ruleSetUrlTestInterval || '3m', tolerance: 50,
+    });
+    groupTags.set(id, tag);
+    usedGroupTags.add(tag);
+    return tag;
+  }
+
+  function scenarioAction(target: RouteTarget): Record<string, unknown> {
+    switch (target.type) {
+      case 'block': return block(modern);
+      case 'node': return routeTo(nodeTag(target.nodeId) ?? 'proxy');
+      case 'group': return routeTo(groupTag(target.groupId, target.strategy) ?? 'proxy');
+      default: return routeTo(target.type);
+    }
+  }
+
+  return { nodeTag, groupTag, scenarioAction };
+}
+
+function ruleSetTag(url: string): string {
+  // Cache entries are keyed by tag, so keep it tied to the URL across config changes.
+  let hash = 0xcbf29ce484222325n;
+  for (const character of url) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(character.codePointAt(0)!)) * 0x100000001b3n);
+  }
+  return `srs-${hash.toString(16)}`;
+}
+
+function buildRouting(
+  { settings, rules, scenarios = [], platform, schema }: SingBoxConfigOptions,
+  targets: ReturnType<typeof createRouteTargets>,
+) {
+  const modern = schema === 'modern';
+  const hijackDns = modern ? { action: 'hijack-dns' } : routeTo('dns-out');
+  const routeRules: Array<Record<string, unknown>> = [];
+  if (settings.tunEnabled) {
+    routeRules.push({ inbound: TUN_TAG, action: 'sniff' }, { protocol: 'dns', ...hijackDns });
+  }
+  routeRules.push({ port: 53, ...hijackDns });
+  const ruleSets = new Map<string, Record<string, unknown> & { tag: string }>();
+  function tagsFor(urls: unknown): string[] {
+    const tags = new Set<string>();
+    if (!Array.isArray(urls)) return [];
+    for (const input of urls) {
+      if (!isValidHttpsUrl(input)) continue;
+      const source = new URL(input);
+      if (!source.pathname.toLowerCase().endsWith('.srs') || source.hash) continue;
+      const url = applyRuleSetMirror(source.href, settings.ruleSetMirrorPrefix);
+      let entry = ruleSets.get(url);
+      if (!entry) {
+        entry = {
+          type: 'remote', format: 'binary', tag: ruleSetTag(url), url,
+          download_detour: 'proxy', update_interval: '1d',
+        };
+        ruleSets.set(url, entry);
+      }
+      tags.add(entry.tag);
+    }
+    return [...tags];
+  }
+  function addPreset(urls: string[], action: Record<string, unknown>) {
+    const tags = tagsFor(urls);
+    if (tags.length) routeRules.push({ rule_set: tags, ...action });
+  }
+  if (settings.routingMode === 'rule') {
+    const enabledRules = rules.filter((rule) => rule.enabled).sort((a, b) => a.priority - b.priority);
+    for (const rule of enabledRules) {
+      const compiled = compileRule(rule, modern, platform);
+      if (!compiled) continue;
+      if (rule.action === 'proxy') {
+        const nodeTag = rule.targetNodeId ? targets.nodeTag(rule.targetNodeId) : undefined;
+        compiled.outbound = nodeTag ?? (rule.targetGroupId ? targets.groupTag(rule.targetGroupId) : undefined) ?? 'proxy';
+      }
+      routeRules.push(compiled);
+    }
+  }
+  if (settings.bypassLan && settings.routingMode !== 'direct') {
+    routeRules.push({ ip_is_private: true, ...LAN_DOMAINS, ...routeTo('direct') });
+  }
+  if (settings.routingMode === 'rule') {
+    if (settings.blockAds) addPreset(settings.adRuleSetUrls ?? AD_RULE_SETS, block(modern));
+    for (const scenario of scenarios.filter((item) => item.enabled).sort((a, b) => a.priority - b.priority)) {
+      const tags = tagsFor(scenario.ruleSetUrls);
+      const domains = [...new Set(scenario.extraDomainSuffixes?.map((domain) => domain.trim()).filter(Boolean))];
+      if (!tags.length && !domains.length) continue;
+      const action = targets.scenarioAction(scenario.target);
+      if (tags.length) routeRules.push({ rule_set: tags, ...action });
+      if (domains.length) routeRules.push({ domain_suffix: domains, ...action });
+    }
+    if (settings.bypassChina) addPreset(settings.chinaRuleSetUrls ?? CHINA_RULE_SETS, routeTo('direct'));
+  }
+  return {
+    rules: routeRules,
+    final: settings.routingMode === 'direct' ? 'direct' : 'proxy',
+    ...(ruleSets.size ? { rule_set: [...ruleSets.values()] } : {}),
+    ...(settings.tunEnabled && platform !== 'android' ? { auto_detect_interface: true } : {}),
+    ...(modern ? { default_domain_resolver: 'dns-direct' } : {}),
+  };
+}
+
+/** Defaults to the 1.11 schema. Select modern for 1.13+ cores. */
+export function buildSingBoxConfig(options: SingBoxConfigOptions): Record<string, unknown> {
+  const { settings, clashApiSecret, platform, schema, cacheFilePath } = options;
+  const modern = schema === 'modern';
+  const inbounds = [mixedInbound('mixed-in', settings.mixedPort, settings.allowLan ? '0.0.0.0' : LOOPBACK)];
+  if (settings.tunEnabled) {
+    const { mode, packages } = settings.perAppProxy;
+    inbounds.push({
+      type: 'tun',
+      tag: TUN_TAG,
+      address: ['172.19.0.1/30', 'fdfe:dcba:9876::1/126'],
+      mtu: settings.tunMtu,
+      stack: settings.tunStack,
+      auto_route: true,
+      ...(platform === 'android'
+        ? { ...(mode !== 'all' && packages.length ? { [`${mode}_package`]: [...new Set(packages)] } : {}) }
+        : { strict_route: true }),
+    });
+  }
+  const outbounds: Array<Record<string, unknown>> = [];
+  const endpoints: Array<Record<string, unknown>> = [];
+  const targets = createRouteTargets(options, outbounds, endpoints);
+  outbounds.push({ type: 'direct', tag: 'direct' });
+  if (!modern) outbounds.push({ type: 'block', tag: 'block' }, { type: 'dns', tag: 'dns-out' });
+  const { routingMode } = settings;
+  const route = buildRouting(options, targets);
+  return {
+    log: { level: 'info', timestamp: true },
+    dns: buildDnsConfig(options),
+    inbounds,
+    outbounds,
+    ...(endpoints.length ? { endpoints } : {}),
+    route,
+    experimental: {
+      clash_api: {
+        external_controller: `${LOOPBACK}:${settings.clashApiPort}`,
+        secret: clashApiSecret,
+        default_mode: routingMode[0].toUpperCase() + routingMode.slice(1),
+      },
+      ...(cacheFilePath || route.rule_set ? {
+        cache_file: { enabled: true, ...(cacheFilePath ? { path: cacheFilePath } : {}) },
+      } : {}),
+    },
+  };
+}
+
+export function buildProbeBatchConfig({
+  nodes, startPort, logLevel = 'warn', schema,
+}: ProbeBatchConfigOptions): ProbeBatchConfigResult {
+  if (!isPort(startPort) || (nodes.length > 0 && !isPort(startPort + nodes.length - 1))) {
+    throw new RangeError('Probe ports must be within 1–65535');
+  }
+  const modern = schema === 'modern';
+  const outbounds: Array<Record<string, unknown>> = [];
+  const endpoints: Array<Record<string, unknown>> = [];
+  const inbounds: Array<Record<string, unknown>> = [];
+  const rules: Array<Record<string, unknown>> = [];
+  const inboundTags: string[] = [];
+  const portMap = nodes.map((node, index) => {
+    const port = startPort + index;
+    const tag = `probe-node-${index + 1}`;
+    const inbound = `probe-in-${index + 1}`;
+    inboundTags.push(inbound);
+    inbounds.push(mixedInbound(inbound, port));
+    if (node.protocol === 'wireguard' && (modern || node.persistentKeepaliveInterval)) {
+      endpoints.push(buildWireGuardEndpoint(node, tag));
+    } else {
+      outbounds.push(buildOutboundFromNode(node, tag));
+    }
+    rules.push({ inbound, ...routeTo(tag) });
+    return { nodeId: node.id, port, tag };
+  });
+  if (modern) {
+    if (inboundTags.length) rules.push({ inbound: inboundTags, invert: true, action: 'reject' });
+  } else {
+    outbounds.push({ type: 'block', tag: 'probe-block' });
+  }
+  return {
+    config: {
+      log: { level: logLevel, timestamp: true },
+      inbounds,
+      outbounds,
+      ...(endpoints.length ? { endpoints } : {}),
+      ...(modern ? { dns: { servers: [{ type: 'local', tag: 'dns-local' }] } } : {}),
+      route: { rules, ...(modern ? { default_domain_resolver: 'dns-local' } : { final: 'probe-block' }) },
+    },
+    portMap,
+  };
+}
+
+export class SingBoxAdapter implements CoreEngineAdapter {
+  buildConfig = buildSingBoxConfig;
+  buildOutbound = buildOutboundFromNode;
+  buildProbeBatchConfig = buildProbeBatchConfig;
+}

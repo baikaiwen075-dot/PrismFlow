@@ -1,0 +1,92 @@
+import { describe, expect, it } from 'vitest';
+import { applyRuleSetMirror, compareSemver, isValidGithubRepo, isValidHttpsUrl, parseGithubRelease } from '../utils/semver.js';
+
+describe('compareSemver', () => {
+  it('orders numeric and prerelease components and ignores build metadata', () => {
+    const ordered = ['1.2.0', '1.10.0-alpha', '1.10.0-alpha.1', '1.10.0-alpha.2', '1.10.0-alpha.10',
+      '1.10.0-alpha.beta', '1.10.0-beta', '1.10.0-rc.1', '1.10.0', '9007199254740992.0.0', '9007199254740993.0.0'];
+    for (let i = 1; i < ordered.length; i++) {
+      expect(compareSemver(ordered[i - 1], ordered[i])).toBe(-1);
+      expect(compareSemver(ordered[i], ordered[i - 1])).toBe(1);
+    }
+    expect(compareSemver('v1.2.3+windows', '1.2.3+android')).toBe(0);
+  });
+
+  it.each(['1.0', '1.0.0.0', '01.0.0', '1.0.0-01', '1.0.0-rc..1', '1.0.0+', '1.0.0\n', 'latest'])(
+    'rejects invalid version %j', (version) => expect(() => compareSemver('1.0.0', version)).toThrow('Invalid semantic version'),
+  );
+});
+
+describe('repository and HTTPS validation', () => {
+  it('requires an owner/repo slug with ordinary path components', () => {
+    expect(isValidGithubRepo('Example-Inc/prism_proxy.js')).toBe(true);
+    for (const value of ['x/..', '../x', 'x/y/z', '/x/y', 'x/y\n', ' x/y', 'x/y?z', 'x/y%2f', null]) {
+      expect(isValidGithubRepo(value)).toBe(false);
+    }
+  });
+
+  it('rejects credentials, ambiguous authorities, unsafe schemes, and invalid ports', () => {
+    expect(isValidHttpsUrl('https://example.com:8443/file.srs?version=1')).toBe(true);
+    expect(isValidHttpsUrl('https://[2001:db8::1]/')).toBe(true);
+    for (const value of ['http://example.com', 'file:///example', 'cmd:test', 'javascript:alert(1)', 'https:///example.com',
+      'https://', 'https://./\\example.com', 'https://example.com:99999', 'https://example.com\n',
+      'https://user:pass@example.com', 'https://@example.com', 'https://example.com/bad%path', ' https://example.com', 42]) {
+      expect(isValidHttpsUrl(value)).toBe(false);
+    }
+  });
+
+  it('applies HTTPS mirror prefixes and ignores invalid ones', () => {
+    const url = 'https://example.com/file.srs';
+    expect(applyRuleSetMirror(url, 'https://example.net')).toBe('https://example.net/' + url);
+    expect(applyRuleSetMirror(url, 'https://example.net/proxy/')).toBe('https://example.net/proxy/' + url);
+    expect(applyRuleSetMirror(url, 'https://example.net/?url=')).toBe('https://example.net/?url=' + url);
+    expect(applyRuleSetMirror(url, 'https://example.net/#fragment')).toBe(url);
+    expect(applyRuleSetMirror(url, 'http://example.net/')).toBe(url);
+    expect(applyRuleSetMirror(url)).toBe(url);
+  });
+});
+
+describe('parseGithubRelease', () => {
+  const repo = 'example/prismflow-test';
+  const prefix = `https://github.com/${repo}/releases/`;
+  const release = { tag_name: 'v1.2.4', html_url: prefix + 'tag/v1.2.4', body: 'Fixture notes',
+    published_at: '2026-01-01T00:00:00Z' };
+
+  it('extracts release metadata and only keeps valid repository assets', () => {
+    const download = prefix + 'download/v1.2.4/example.zip';
+    const assets = [
+      { name: 'example.zip', size: 123, browser_download_url: download },
+      { name: 'negative.zip', size: -1, browser_download_url: download },
+      { name: 'extra.zip', size: 1, browser_download_url: 'https://example.com/extra.zip' },
+      null,
+    ];
+    expect(parseGithubRelease({ ...release, assets }, 'v1.2.3', repo)).toEqual({
+      currentVersion: 'v1.2.3', latestVersion: '1.2.4', hasUpdate: true, releaseUrl: release.html_url,
+      releaseNotes: release.body, publishedAt: release.published_at,
+      assets: [{ name: 'example.zip', size: 123, downloadUrl: download }],
+    });
+  });
+
+  it('handles equal and older releases and nullable optional metadata', () => {
+    const { tag_name, html_url } = release;
+    expect(parseGithubRelease({ tag_name, html_url }, '1.2.4+local', repo)).toMatchObject({
+      hasUpdate: false, releaseNotes: '', publishedAt: null, assets: [],
+    });
+    expect(parseGithubRelease(release, '1.3.0', repo).hasUpdate).toBe(false);
+  });
+
+  it('rejects malformed releases and URLs outside the repository release path', () => {
+    for (const html_url of [
+      'https://github.com.evil.example/example/prismflow-test/releases/tag/v1.2.4',
+      'https://github.com/example/prismflow-other/releases/tag/v1.2.4',
+      'https://github.com/example/prismflow-test/releases.fake/tag/v1.2.4',
+      prefix + '%2e%2e/issues',
+      'http://github.com/example/prismflow-test/releases/tag/v1.2.4',
+    ]) {
+      expect(() => parseGithubRelease({ ...release, html_url }, '1.2.3', repo)).toThrow('Invalid GitHub release');
+    }
+    expect(() => parseGithubRelease(null, '1.2.3', repo)).toThrow('Invalid GitHub release');
+    expect(() => parseGithubRelease({ ...release, tag_name: 'latest' }, '1.2.3', repo)).toThrow('Invalid semantic version');
+    expect(() => parseGithubRelease(release, '1.2.3', 'example/..')).toThrow('Invalid GitHub repository');
+  });
+});

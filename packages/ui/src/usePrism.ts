@@ -1,0 +1,359 @@
+import { buildSingBoxConfig, createInitialState, filterNodes, MANUAL_GROUP_ID, normalizePersistedState, parseSubscriptionContent, parseSubscriptionUserInfo,
+  serializeProxyUri, type AppSettings, type CoreStatus, type LogEntry, type PersistedState,
+  type PlatformInfo, type ProxyNode, type RoutingRule, type ScenarioRule, type SubscriptionGroup } from '@prismflow/core'
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
+import { getPrismBridge } from './bridge'
+import { type Message, translate } from './i18n'
+import { emptyTraffic, id } from './model'
+
+export class UiError extends Error {
+  constructor(readonly key: Message) { super(key) }
+}
+
+function clearRemovedTargets(state: PersistedState, nodeIds: ReadonlySet<string>, groupId?: string): PersistedState {
+  const removedNode = (targetId?: string) => targetId !== undefined && nodeIds.has(targetId)
+  const removedGroup = (targetId?: string) => groupId !== undefined && targetId === groupId
+  return {
+    ...state,
+    scenarios: state.scenarios?.map((scenario) => {
+      const { target } = scenario
+      return (target.type === 'node' && removedNode(target.nodeId)) || (target.type === 'group' && removedGroup(target.groupId))
+        ? { ...scenario, target: { type: 'proxy' } } : scenario
+    }),
+    rules: state.rules.map((rule) => (removedNode(rule.targetNodeId) || removedGroup(rule.targetGroupId))
+      ? { ...rule, targetNodeId: undefined, targetGroupId: undefined } : rule),
+  }
+}
+
+export function usePrismController() {
+  const [bridge] = useState(getPrismBridge)
+  const [state, setState] = useState(createInitialState)
+  const stateRef = useRef(state)
+  const [platform, setPlatform] = useState<PlatformInfo>({ platform: 'browser' })
+  const statusRef = useRef<CoreStatus>({ running: false })
+  const [status, setStatus] = useState(statusRef.current)
+  const [ready, setReady] = useState(false)
+  const [loadError, setLoadError] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [history, setHistory] = useState<(typeof emptyTraffic)[]>([])
+  const [logs, setLogs] = useState<LogEntry[]>([])
+  const [notice, setNotice] = useState<{ key: Message; detail?: string; error?: boolean }>()
+  const pendingSaves = useRef<Promise<void>>(Promise.resolve())
+  const operation = useRef(false)
+  const [updating, setUpdating] = useState<string[]>([])
+  const subscriptions = useRef(new Set<string>())
+  const autoAttempts = useRef(new Map<string, number>())
+  const t = translate(state.settings.language)
+
+  const report = useCallback((error: unknown) => {
+    if (error instanceof UiError) {
+      setNotice({ key: error.key, error: true })
+      return
+    }
+    const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+    const clean = raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '').trim()
+    const portMatch = /PORT_IN_USE:(\d+)/.exec(clean)
+    if (portMatch) {
+      setNotice({ key: 'portInUse', detail: portMatch[1], error: true })
+      return
+    }
+    if (/Only one usage of each socket address|address already in use|EADDRINUSE/i.test(clean)) {
+      setNotice({ key: 'portInUse', detail: String(stateRef.current.settings.mixedPort), error: true })
+      return
+    }
+    if (clean.includes('CORE_MISSING') || /\bENOENT\b/.test(clean)) {
+      setNotice({ key: 'coreMissing', error: true })
+      return
+    }
+    if (/administrator/i.test(clean)) {
+      setNotice({ key: 'adminRequired', error: true })
+      return
+    }
+    setNotice({ key: 'failed', detail: clean ? clean.slice(0, 120) : undefined, error: true })
+  }, [])
+
+  const refreshStatus = useCallback(async () => {
+    const next = await bridge.getCoreStatus()
+    statusRef.current = next
+    setStatus(next)
+  }, [bridge])
+
+  const initialize = useCallback(async () => {
+    setLoadError(false)
+    try {
+      const [persisted, info] = await Promise.all([bridge.loadState(), bridge.getPlatformInfo(), refreshStatus()])
+      const normalized = normalizePersistedState(persisted)
+      stateRef.current = normalized
+      setState(normalized)
+      setPlatform(info)
+      setReady(true)
+    } catch { setLoadError(true) }
+  }, [bridge, refreshStatus])
+
+  useEffect(() => { void initialize() }, [initialize])
+  useEffect(() => {
+    const offTraffic = bridge.onTraffic((traffic) => setHistory((current) => [...current.slice(-59), traffic]))
+    const offLogs = bridge.onLog((entry) => setLogs((current) => [...current.slice(-499), entry]))
+    const poll = window.setInterval(() => {
+      if (!operation.current) void refreshStatus().catch(() => {})
+    }, 2500)
+    return () => { offTraffic(); offLogs(); window.clearInterval(poll) }
+  }, [bridge, refreshStatus])
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = state.settings.theme
+    document.documentElement.lang = state.settings.language
+    const meta = document.querySelector('meta[name="theme-color"]')
+    if (meta) meta.setAttribute('content', state.settings.theme === 'dark' ? '#141519' : '#FFFFFF')
+  }, [state.settings.theme, state.settings.language])
+
+  useEffect(() => {
+    if (!notice || notice.error) return
+    const timeout = window.setTimeout(() => setNotice(undefined), 4000)
+    return () => window.clearTimeout(timeout)
+  }, [notice])
+
+  const commit = useCallback((change: (current: PersistedState) => PersistedState) => {
+    const next = change(stateRef.current)
+    if (next === stateRef.current) return
+    stateRef.current = next
+    setState(next)
+    pendingSaves.current = pendingSaves.current.then(() => bridge.saveState(next)).catch(() => {
+      setNotice({ key: 'saveFailed', error: true })
+    })
+  }, [bridge])
+
+  const run = useCallback(async (work: () => Promise<void>): Promise<boolean> => {
+    if (operation.current) return false
+    operation.current = true
+    setBusy(true)
+    try { await work(); return true }
+    catch (error) { report(error); return false }
+    finally {
+      await refreshStatus().catch(() => {})
+      operation.current = false
+      setBusy(false)
+    }
+  }, [refreshStatus, report])
+
+  const configure = useCallback(async (node: ProxyNode, current: PersistedState) => {
+    const { settings, rules, nodes, groups, scenarios } = current
+    const native = platform.platform === 'browser' ? undefined : platform.platform
+    const version = /\b(?:v)?(\d+)\.(\d+)/.exec(statusRef.current.coreVersion ?? '')
+    const modern = version && (Number(version[1]) > 1 || (Number(version[1]) === 1 && Number(version[2]) >= 13))
+    const runtimeSettings = native === 'android' ? { ...settings, tunEnabled: true } : settings
+    const config = JSON.stringify(buildSingBoxConfig({ node, settings: runtimeSettings, rules, nodes, groups, scenarios, platform: native,
+      schema: modern ? 'modern' : '1.11', clashApiSecret: id() + id() }))
+    if (statusRef.current.running) await bridge.restartProxy(node.id, config, settings)
+    else await bridge.startProxy(node.id, config, settings)
+  }, [bridge, platform.platform])
+
+  const connect = (node: ProxyNode) => run(async () => {
+    const current = stateRef.current
+    setHistory([])
+    await configure(node, current)
+    commit((latest) => ({ ...latest, activeNodeId: node.id }))
+  })
+
+  const changeSettings = (patch: Partial<AppSettings>) => run(async () => {
+    const current = stateRef.current
+    const settings = { ...current.settings, ...patch }
+    const changed = <K extends keyof AppSettings>(key: K) => JSON.stringify(settings[key]) !== JSON.stringify(current.settings[key])
+    const runtime = ['mixedPort', 'clashApiPort', 'allowLan', 'routingMode', 'tunEnabled', 'tunStack', 'tunMtu',
+      'dnsRemote', 'dnsDirect', 'fakeIpEnabled', 'bypassLan', 'bypassChina', 'blockAds',
+      'chinaRuleSetUrls', 'adRuleSetUrls', 'perAppProxy', 'ruleSetUrlTestInterval', 'ruleSetMirrorPrefix'] as const
+    const node = current.nodes.find(({ id }) => id === statusRef.current.nodeId)
+    if (changed('perAppProxy') && ['browser', 'android'].includes(platform.platform)) {
+      await bridge.setPerAppProxy(settings.perAppProxy)
+    }
+    if (node && statusRef.current.running && runtime.some(changed)) {
+      const { mode, packages } = settings.perAppProxy
+      if (platform.platform === 'android' && mode === 'include' && packages.length === 0) await bridge.stopProxy()
+      else await configure(node, { ...current, settings })
+    }
+    if (['browser', 'windows'].includes(platform.platform) && (changed('systemProxyMode') || changed('mixedPort'))) {
+      await bridge.setSystemProxy(settings.systemProxyMode, '127.0.0.1', settings.mixedPort)
+    }
+    commit((latest) => ({ ...latest, settings }))
+  })
+
+  const changeRules = (edit: (rules: RoutingRule[]) => RoutingRule[]) => run(async () => {
+    const current = stateRef.current
+    const rules = edit([...current.rules].sort((left, right) => left.priority - right.priority))
+      .map((rule, priority) => ({ ...rule, priority }))
+    const node = current.nodes.find(({ id }) => id === statusRef.current.nodeId)
+    if (node && statusRef.current.running && current.settings.routingMode === 'rule') await configure(node, { ...current, rules })
+    commit((latest) => ({ ...latest, rules }))
+  })
+
+  const changeScenarios = (edit: (scenarios: ScenarioRule[]) => ScenarioRule[]) => run(async () => {
+    const current = stateRef.current
+    const scenarios = edit([...(current.scenarios ?? [])].sort((left, right) => left.priority - right.priority))
+      .map((scenario, priority) => ({ ...scenario, priority }))
+    const node = current.nodes.find(({ id }) => id === statusRef.current.nodeId)
+    if (node && statusRef.current.running && current.settings.routingMode === 'rule') await configure(node, { ...current, scenarios })
+    commit((latest) => ({ ...latest, scenarios }))
+  })
+
+  const replaceState = (next: PersistedState) => run(async () => {
+    if (statusRef.current.running) await bridge.stopProxy()
+    setHistory([])
+    commit(() => next)
+  })
+
+  const saveNode = (node: ProxyNode) => run(async () => {
+    const current = stateRef.current
+    if (!current.groups.some(({ id }) => id === node.groupId)) throw new UiError('invalidNode')
+    if (statusRef.current.running && statusRef.current.nodeId === node.id) await configure(node, current)
+    commit((latest) => ({
+      ...latest, nodes: latest.nodes.some(({ id }) => id === node.id)
+        ? latest.nodes.map((item) => item.id === node.id ? node : item)
+        : [...latest.nodes, node],
+    }))
+  })
+
+  async function applyRemoval(edit: (state: PersistedState) => PersistedState) {
+    const current = stateRef.current
+    const next = edit(current)
+    const { running, nodeId } = statusRef.current
+    const node = next.nodes.find(({ id }) => id === nodeId)
+    const hasExtraTargets = current.scenarios?.some(({ enabled, target }) => enabled && (target.type === 'node' || target.type === 'group'))
+      || current.rules.some(({ enabled, action, targetNodeId, targetGroupId }) => enabled && action === 'proxy' && (targetNodeId || targetGroupId))
+    if (running && !node && current.nodes.some(({ id }) => id === nodeId)) await bridge.stopProxy()
+    if (running && node && current.settings.routingMode === 'rule' && hasExtraTargets) await configure(node, next)
+    commit(edit)
+  }
+
+  const removeNodes = (keep: (nodes: ProxyNode[]) => ProxyNode[], groupId?: string) => run(() => {
+    const original = stateRef.current.nodes
+    const kept = new Set(keep(original).map(({ id }) => id))
+    const removed = (node: ProxyNode) => !kept.has(node.id) || node.groupId === groupId
+    const removing = new Set(original.filter(removed).map(({ id }) => id))
+    return applyRemoval((current) => ({
+      ...clearRemovedTargets(current, removing, groupId), nodes: current.nodes.filter((node) => !removed(node)),
+      groups: current.groups.filter(({ id }) => id !== groupId),
+      activeNodeId: current.nodes.some((node) => node.id === current.activeNodeId && removed(node)) ? null : current.activeNodeId,
+    }))
+  })
+
+  const fetchSubscription = useCallback(async (group: SubscriptionGroup) => {
+    if (!group.url) throw new UiError('invalidUrl')
+    const regex = (value?: string) => {
+      try { return value ? new RegExp(value) : undefined }
+      catch { throw new UiError('invalidRegex') }
+    }
+    const includeRegex = regex(group.filterRegex)
+    const excludeRegex = regex(group.excludeRegex)
+    const response = await bridge.fetchSubscription(group.url, group.userAgent)
+    const parsed = parseSubscriptionContent(response.body, group.id)
+    if (!parsed.nodes.length) throw new UiError('noSubscriptionNodes')
+    return { nodes: filterNodes(parsed.nodes, { includeRegex, excludeRegex }),
+      usage: parseSubscriptionUserInfo(response.userInfoHeader), skipped: parsed.errors.length }
+  }, [bridge])
+
+  const updateSubscriptions = useCallback(async (groups: SubscriptionGroup[]) => {
+    await Promise.all(groups.map(async (group) => {
+      if (subscriptions.current.has(group.id)) return
+      subscriptions.current.add(group.id)
+      autoAttempts.current.set(group.id, Date.now())
+      setUpdating([...subscriptions.current])
+      try {
+        const { nodes, usage, skipped } = await fetchSubscription(group)
+        const current = stateRef.current
+        if (!current.groups.includes(group)) return
+        const existing = new Map<string, ProxyNode[]>()
+        for (const node of current.nodes) {
+          if (node.groupId !== group.id) continue
+          const key = serializeProxyUri(node)
+          const matches = existing.get(key)
+          if (matches) matches.push(node)
+          else existing.set(key, [node])
+        }
+        const next = nodes.map((node) => existing.get(serializeProxyUri(node))?.shift() ?? node)
+        const ids = new Set(next.map(({ id }) => id))
+        const removed = (nodeId?: string | null) => current.nodes.some((node) =>
+          node.id === nodeId && node.groupId === group.id && !ids.has(node.id))
+        if (statusRef.current.running && removed(statusRef.current.nodeId)) {
+          if (!await run(() => bridge.stopProxy())) return
+        }
+        commit((latest) => latest.groups.includes(group) ? {
+          ...clearRemovedTargets(latest, new Set(latest.nodes.filter(({ id }) => removed(id)).map(({ id }) => id))),
+          nodes: [...latest.nodes.filter(({ groupId }) => groupId !== group.id), ...next],
+          activeNodeId: removed(latest.activeNodeId) ? null : latest.activeNodeId,
+          groups: latest.groups.map((item) => item === group ? { ...group, usage, lastUpdatedAt: Date.now() } : item),
+        } : latest)
+        if (skipped) setNotice({ key: 'skipped', detail: String(skipped) })
+      } catch (error) { report(error) }
+      finally {
+        subscriptions.current.delete(group.id)
+        setUpdating([...subscriptions.current])
+      }
+    }))
+  }, [bridge, commit, fetchSubscription, report, run])
+
+  useEffect(() => {
+    if (!ready) return
+    const updateDue = () => {
+      const now = Date.now()
+      const due = stateRef.current.groups.filter((group) => group.enabled && group.url && group.autoUpdateIntervalHours > 0
+        && now - Math.max(group.lastUpdatedAt ?? 0, autoAttempts.current.get(group.id) ?? 0) >= group.autoUpdateIntervalHours * 3600000)
+      if (due.length) void updateSubscriptions(due)
+    }
+    const timer = window.setInterval(updateDue, 60000)
+    return () => window.clearInterval(timer)
+  }, [ready, updateSubscriptions])
+
+  const saveGroups = useCallback((edit: (groups: SubscriptionGroup[]) => SubscriptionGroup[]) => {
+    commit((current) => ({ ...current, groups: edit(current.groups) }))
+  }, [commit])
+
+  const moveNodesToGroup = useCallback((nodeIds: Set<string>, targetGroupId: string) => {
+    if (!nodeIds.size) return
+    commit((current) => {
+      if (!current.groups.some((item) => item.id === targetGroupId)) return current
+      return {
+        ...current,
+        nodes: current.nodes.map((node) => nodeIds.has(node.id) ? { ...node, groupId: targetGroupId, updatedAt: Date.now() } : node),
+      }
+    })
+  }, [commit])
+
+  const deleteGroup = (groupId: string, deleteContainedNodes: boolean) => {
+    if (groupId === MANUAL_GROUP_ID) return Promise.resolve(false)
+    if (deleteContainedNodes) return removeNodes((nodes) => nodes.filter((node) => node.groupId !== groupId), groupId)
+    return run(() =>
+      applyRemoval((current) => {
+        const hasManual = current.groups.some((item) => item.id === MANUAL_GROUP_ID)
+        const fallbackGroups = hasManual
+          ? current.groups.filter((item) => item.id !== groupId)
+          : [{ id: MANUAL_GROUP_ID, name: 'Manual', enabled: true, autoUpdateIntervalHours: 0, lastUpdatedAt: null }, ...current.groups.filter((item) => item.id !== groupId)]
+        return {
+          ...clearRemovedTargets(current, new Set(), groupId),
+          groups: fallbackGroups,
+          nodes: current.nodes.map((node) => node.groupId === groupId ? { ...node, groupId: MANUAL_GROUP_ID } : node),
+        }
+      })
+    )
+  }
+
+  const active = state.nodes.find(({ id }) => id === (status.running ? status.nodeId : state.activeNodeId))
+  return {
+    bridge, state, platform: platform.platform, status, ready, loadError, initialize, t, busy, active,
+    history, traffic: history.at(-1) ?? emptyTraffic, logs, clearLogs: () => setLogs([]), notice, setNotice, report,
+    commit, run, connect, changeRules, changeScenarios, changeSettings, replaceState, saveNode, removeNodes, saveGroups, moveNodesToGroup, deleteGroup,
+    updating, fetchSubscription, updateSubscriptions,
+    toggle: async () => {
+      if (statusRef.current.running) return run(() => bridge.stopProxy())
+      const node = active ?? state.nodes[0]
+      return node ? connect(node) : false
+    },
+  }
+}
+
+export const PrismContext = createContext<ReturnType<typeof usePrismController> | null>(null)
+
+export function usePrism() {
+  const prism = useContext(PrismContext)
+  if (!prism) throw new Error('PrismContext is missing')
+  return prism
+}

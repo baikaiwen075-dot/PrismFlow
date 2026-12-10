@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  workspace:
+    runs-on: ubuntu-latest
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Validate workflow YAML
+        run: |
+          node -e 'const fs = require("node:fs"); const yaml = require("yaml"); for (const file of fs.readdirSync(".github/workflows").filter((name) => name.endsWith(".yml"))) { const doc = yaml.parseDocument(fs.readFileSync(".github/workflows/" + file, "utf8")); if (doc.errors.length || doc.warnings.length) throw new Error(file + ": " + [...doc.errors, ...doc.warnings].join("\n")); }'

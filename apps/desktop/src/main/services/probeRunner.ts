@@ -1,0 +1,212 @@
+import { createConnection, createServer, type Server } from 'node:net';
+import { performance } from 'node:perf_hooks';
+import {
+  buildProbeBatchConfig,
+  type AppSettings, type NodeTestKind, type NodeTestResult, type ProxyNode,
+  type SingBoxConfigOptions, type TestBatchProgress,
+} from '@prismflow/core';
+import { launchCore, portReady, waitForCore, type RunningCore } from './coreProcess';
+import { proxyGet } from './proxyHttp';
+
+type Progress = (event: TestBatchProgress) => void;
+type Launch = (configJson: string, ports: number[], signal: AbortSignal) => Promise<RunningCore>;
+const maxBatchPorts = 32;
+
+function duration(ms: number): number {
+  if (!Number.isFinite(ms) || ms <= 0) throw new Error('Probe timeout must be positive');
+  return Math.min(Math.ceil(ms), 2_147_483_647);
+}
+
+function tcpLatency(node: ProxyNode, signal: AbortSignal): Promise<number> {
+  const start = performance.now();
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
+    const socket = createConnection({ host: node.server, port: node.port, signal });
+    socket.once('connect', () => {
+      const elapsed = performance.now() - start;
+      socket.destroy();
+      resolve(Math.max(1, Math.round(elapsed)));
+    });
+    socket.once('error', (error) => { socket.destroy(); reject(error); });
+  });
+}
+
+export async function allocateProbePorts(count: number): Promise<number[]> {
+  const reservations: Server[] = [];
+  try {
+    const ports: number[] = [];
+    for (let index = 0; index < count; index++) {
+      const server = createServer((socket) => socket.destroy());
+      reservations.push(server);
+      const port = await new Promise<number>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+          const address = server.address();
+          if (!address || typeof address === 'string') reject(new Error('Could not allocate a probe port'));
+          else resolve(address.port);
+        });
+      });
+      ports.push(port);
+    }
+    return ports;
+  } finally {
+    await Promise.all(reservations.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
+  }
+}
+
+function failed(kind: NodeTestKind, nodeId: string, error: unknown): NodeTestResult {
+  const message = error instanceof Error ? error.message : String(error);
+  return kind === 'speed' ? {
+    nodeId, kind, error: message, bytesPerSecond: 0, peakBytesPerSecond: 0, bytesDownloaded: 0,
+  } : { nodeId, kind, error: message, latencyMs: -1 };
+}
+
+async function throughProxy(
+  kind: 'realDelay' | 'speed', nodeId: string, port: number, url: string, timeoutMs: number, signal: AbortSignal,
+): Promise<NodeTestResult> {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const started = performance.now();
+  const reply = await proxyGet(url, port, AbortSignal.any([signal, timeout]));
+  try {
+    if (kind === 'realDelay') {
+      return { nodeId, kind, latencyMs: Math.max(1, Math.round(performance.now() - started)) };
+    }
+    let bytesDownloaded = 0;
+    let peak = 0;
+    let sampleBytes = 0;
+    const bodyStart = performance.now();
+    let sampleStart = bodyStart;
+    const rate = (bytes: number, elapsed: number) => Math.round(bytes * 1000 / Math.max(1, elapsed));
+    try {
+      for await (const chunk of reply.response) {
+        bytesDownloaded += (chunk as Buffer).length;
+        sampleBytes += (chunk as Buffer).length;
+        const now = performance.now();
+        if (now - sampleStart >= 250) {
+          peak = Math.max(peak, rate(sampleBytes, now - sampleStart));
+          sampleStart = now;
+          sampleBytes = 0;
+        }
+      }
+    } catch (error) {
+      if (signal.aborted || !timeout.aborted || bytesDownloaded === 0) throw error;
+    }
+    const end = performance.now();
+    const bytesPerSecond = rate(bytesDownloaded, end - bodyStart);
+    const peakBytesPerSecond = Math.max(peak, bytesPerSecond, rate(sampleBytes, end - sampleStart));
+    return { nodeId, kind, bytesDownloaded, bytesPerSecond, peakBytesPerSecond };
+  } finally {
+    reply.close();
+  }
+}
+
+export class ProbeRunner {
+  private readonly active = new Map<AbortController, Promise<NodeTestResult[]>>();
+
+  constructor(
+    private readonly launch: Launch,
+    private readonly schema: () => Promise<SingBoxConfigOptions['schema']> = async () => '1.11',
+  ) {}
+
+  async cancelTests(): Promise<void> {
+    const active = [...this.active];
+    for (const [controller] of active) controller.abort();
+    await Promise.allSettled(active.map(([, batch]) => batch));
+  }
+
+  testTcping(nodes: ProxyNode[], timeoutMs: number, concurrency: number, progress?: Progress): Promise<NodeTestResult[]> {
+    const timeout = duration(timeoutMs);
+    return this.run(nodes, 'tcping', progress, (signal, emit) => this.pool(nodes, concurrency, signal, emit, 'tcping',
+      async (node) => ({
+        nodeId: node.id, kind: 'tcping',
+        latencyMs: await tcpLatency(node, AbortSignal.any([signal, AbortSignal.timeout(timeout)])),
+      })));
+  }
+
+  testRealDelay(nodes: ProxyNode[], settings: AppSettings, progress?: Progress): Promise<NodeTestResult[]> {
+    return this.proxyBatch('realDelay', nodes, settings.delayTestUrl, duration(settings.delayTestTimeoutMs),
+      settings.delayTestConcurrency, progress);
+  }
+
+  testDownloadSpeed(nodes: ProxyNode[], settings: AppSettings, progress?: Progress): Promise<NodeTestResult[]> {
+    return this.proxyBatch('speed', nodes, settings.speedTestUrl, duration(settings.speedTestTimeoutMs),
+      settings.speedTestConcurrency, progress);
+  }
+
+  private proxyBatch(
+    kind: 'realDelay' | 'speed', nodes: ProxyNode[], url: string, timeoutMs: number, concurrency: number,
+    progress?: Progress,
+  ): Promise<NodeTestResult[]> {
+    return this.run(nodes, kind, progress, async (signal, emit) => {
+      const schema = nodes.length ? await this.schema() : undefined;
+      for (let index = 0; index < nodes.length && !signal.aborted; index += maxBatchPorts) {
+        const chunk = nodes.slice(index, index + maxBatchPorts);
+        let core: RunningCore | undefined;
+        let ports: number[];
+        try {
+          ports = await allocateProbePorts(chunk.length);
+          signal.throwIfAborted();
+          const { config } = buildProbeBatchConfig({ nodes: chunk, startPort: 1, schema });
+          const inbounds = config.inbounds as Array<Record<string, unknown>>;
+          inbounds.forEach((inbound, index) => { inbound.listen_port = ports[index]; });
+          core = await this.launch(JSON.stringify(config), ports, signal);
+          await waitForCore(core, async (readySignal) => {
+            const ready = await Promise.all(ports.map((port) => portReady(port, readySignal)));
+            return ready.every(Boolean);
+          }, signal);
+        } catch (error) {
+          await core?.stop();
+          if (!signal.aborted) chunk.forEach((node, offset) => emit(index + offset, failed(kind, node.id, error)));
+          continue;
+        }
+        try {
+          await this.pool(chunk, concurrency, signal, (offset, result) => emit(index + offset, result), kind,
+            (node, offset) => throughProxy(kind, node.id, ports[offset], url, timeoutMs, signal));
+        } finally {
+          await core.stop();
+        }
+      }
+    });
+  }
+
+  private run(
+    nodes: ProxyNode[], kind: NodeTestKind, progress: Progress | undefined,
+    work: (signal: AbortSignal, emit: (index: number, result: NodeTestResult) => void) => Promise<void>,
+  ): Promise<NodeTestResult[]> {
+    const controller = new AbortController();
+    const results: NodeTestResult[] = [];
+    let completed = 0;
+    const batch = Promise.resolve().then(async () => {
+      await work(controller.signal, (index, result) => {
+        results[index] = result;
+        progress?.({ kind, completed: ++completed, total: nodes.length, result });
+      });
+      return results.filter(Boolean);
+    }).finally(() => { this.active.delete(controller); });
+    this.active.set(controller, batch);
+    return batch;
+  }
+
+  private async pool(
+    nodes: ProxyNode[], concurrency: number, signal: AbortSignal,
+    emit: (index: number, result: NodeTestResult) => void, kind: NodeTestKind,
+    test: (node: ProxyNode, index: number) => Promise<NodeTestResult>,
+  ): Promise<void> {
+    const limit = Math.min(nodes.length, 64, Math.max(1, Math.floor(concurrency) || 1));
+    let next = 0;
+    await Promise.all(Array.from({ length: limit }, async () => {
+      while (!signal.aborted && next < nodes.length) {
+        const index = next++;
+        const node = nodes[index];
+        const result = await test(node, index).catch((error: unknown) => failed(kind, node.id, error));
+        if (!signal.aborted) emit(index, result);
+      }
+    }));
+  }
+}
+
+export function createProbeRunner(
+  executable: string, runtime: string, schema: () => Promise<SingBoxConfigOptions['schema']>,
+): ProbeRunner {
+  return new ProbeRunner((config) => launchCore(executable, runtime, config, () => {}), schema);
+}

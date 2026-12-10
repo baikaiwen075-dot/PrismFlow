@@ -1,0 +1,156 @@
+import { createServer as httpServer, type RequestListener } from 'node:http';
+import { createServer } from 'node:net';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { createDefaultSettings, type ProxyNode, type TestBatchProgress } from '@prismflow/core';
+import { describe, expect, it, vi } from 'vitest';
+import { allocateProbePorts, ProbeRunner } from '../main/services/probeRunner';
+import { closeServer, listen } from './fixtures';
+
+const node = (id: string, port: number): ProxyNode => ({
+  id, name: id, port, protocol: 'http', server: '127.0.0.1', groupId: 'manual', createdAt: 0, updatedAt: 0,
+});
+const synthetic = (count: number) => Array.from({ length: count }, (_, i) => node(String(i), 10808));
+
+function proxyStub(handle: RequestListener, onConnect?: (authority: string, firstByte: number) => void) {
+  const stop = vi.fn();
+  const start = vi.fn(async (config: string, ports: number[]) => {
+    const { inbounds } = JSON.parse(config) as { inbounds: { listen: string; listen_port: number }[] };
+    expect(inbounds.map((inbound) => inbound.listen_port)).toEqual(ports);
+    expect(inbounds.every((inbound) => inbound.listen === '127.0.0.1')).toBe(true);
+    const servers = await Promise.all(ports.map(async (port) => {
+      const server = httpServer(handle);
+      server.on('connect', (req, socket, head) => {
+        socket.on('error', () => {});
+        socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        const respond = (data: Buffer) => {
+          onConnect?.(req.url ?? '', data[0]);
+          socket.end('fixture closes during TLS handshake');
+        };
+        if (head.length) respond(head);
+        else socket.once('data', respond);
+      });
+      await listen(server, port);
+      return server;
+    }));
+    let resolve!: () => void;
+    const closed = new Promise<Record<string, never>>((finish) => { resolve = () => finish({}); });
+    return {
+      closed,
+      async stop() {
+        stop();
+        for (const server of servers) server.closeAllConnections();
+        await Promise.all(servers.map(closeServer));
+        resolve();
+      },
+    };
+  });
+  return { runner: new ProbeRunner(start), start, stop };
+}
+
+describe('ProbeRunner', () => {
+  it('allocates unique loopback ports and releases reservations for the process', async () => {
+    const ports = await allocateProbePorts(4);
+    expect(new Set(ports).size).toBe(4);
+    await Promise.all(ports.map((port) => listen(createServer(), port)));
+  });
+
+  it('reports native TCP results with progress and cancellation', async () => {
+    const port = await listen(createServer((socket) => socket.end()));
+    const [unused] = await allocateProbePorts(1);
+    const runner = new ProbeRunner(vi.fn());
+    const progress: TestBatchProgress[] = [];
+    const result = await runner.testTcping([node('reachable', port), node('unreachable', unused)], 500, 2,
+      (event) => progress.push(event));
+    expect(result[0]).toMatchObject({ nodeId: 'reachable', kind: 'tcping', latencyMs: expect.any(Number) });
+    expect(result[0]).not.toHaveProperty('error');
+    expect(result[1]).toMatchObject({ nodeId: 'unreachable', latencyMs: -1 });
+    expect(progress.map(({ completed, total }) => [completed, total])).toEqual([[1, 2], [2, 2]]);
+
+    const cancelled = await runner.testTcping([node('first', port), node('second', port)], 500, 1,
+      () => { void runner.cancelTests(); });
+    expect(cancelled.map(({ nodeId }) => nodeId)).toEqual(['first']);
+  });
+
+  it('measures HTTP response-header timing through the proxy with bounded concurrency', async () => {
+    let running = 0;
+    let peak = 0;
+    const urls: string[] = [];
+    const { runner, stop } = proxyStub(async (req, res) => {
+      urls.push(req.url ?? '');
+      peak = Math.max(peak, ++running);
+      await sleep(35);
+      running--;
+      res.writeHead(204).end();
+    });
+    const delayTestUrl = 'http://example.com:8080/generate_204?test=1';
+    const updates: TestBatchProgress[] = [];
+    const result = await runner.testRealDelay(synthetic(5), {
+      ...createDefaultSettings(), delayTestUrl, delayTestConcurrency: 2,
+    }, (event) => updates.push(event));
+    expect(peak).toBe(2);
+    expect(urls).toEqual(Array(5).fill(delayTestUrl));
+    result.forEach((entry) => {
+      expect(entry.kind).toBe('realDelay');
+      expect(entry.kind === 'realDelay' && entry.latencyMs).toBeGreaterThanOrEqual(30);
+    });
+    expect(updates.map(({ completed }) => completed)).toEqual([1, 2, 3, 4, 5]);
+    expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it('uses CONNECT for HTTPS and attempts TLS through the established tunnel', async () => {
+    const connect = vi.fn();
+    const { runner, stop } = proxyStub((_req, res) => res.writeHead(500).end(), connect);
+    const result = await runner.testRealDelay(synthetic(1), {
+      ...createDefaultSettings(), delayTestUrl: 'https://example.com:8443/generate_204', delayTestTimeoutMs: 500,
+    });
+    expect(connect).toHaveBeenCalledWith('example.com:8443', 0x16);
+    expect(result[0]).toMatchObject({ kind: 'realDelay', latencyMs: -1, error: expect.any(String) });
+    expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it('streams download bytes and computes average and peak throughput', async () => {
+    const { runner, stop } = proxyStub(async (_req, res) => {
+      res.write(Buffer.alloc(8192));
+      await sleep(35);
+      res.end(Buffer.alloc(16384));
+    });
+    const progress = vi.fn();
+    const [result] = await runner.testDownloadSpeed(synthetic(1), {
+      ...createDefaultSettings(), speedTestUrl: 'http://example.com/download',
+    }, progress);
+    expect(result.kind).toBe('speed');
+    if (result.kind !== 'speed') throw new Error('Expected throughput');
+    expect(result.bytesDownloaded).toBe(24576);
+    expect(result.bytesPerSecond).toBeGreaterThan(0);
+    expect(result.peakBytesPerSecond).toBeGreaterThanOrEqual(result.bytesPerSecond);
+    expect(progress).toHaveBeenCalledWith({ kind: 'speed', completed: 1, total: 1, result });
+    expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it('reports partial throughput on timeout and cancels stalled batches before emitting results', async () => {
+    let captured = 0;
+    const { runner, stop } = proxyStub((_req, res) => {
+      captured++;
+      res.write(Buffer.alloc(8192));
+    });
+    const settings = { ...createDefaultSettings(), speedTestUrl: 'http://example.com/stream' };
+    const [result] = await runner.testDownloadSpeed(synthetic(1), { ...settings, speedTestTimeoutMs: 150 });
+    expect(result).toMatchObject({ kind: 'speed', bytesDownloaded: 8192, bytesPerSecond: expect.any(Number) });
+    const progress = vi.fn();
+    const batch = runner.testDownloadSpeed(synthetic(3), { ...settings, speedTestConcurrency: 1 }, progress);
+    await expect.poll(() => captured).toBe(2);
+    await runner.cancelTests();
+    expect(await batch).toEqual([]);
+    expect(progress).not.toHaveBeenCalled();
+    expect(captured).toBe(2);
+    expect(stop).toHaveBeenCalledTimes(2);
+  });
+
+  it('emits setup errors for every node when a probe core cannot start', async () => {
+    const runner = new ProbeRunner(async () => { throw new Error('core unavailable'); });
+    const progress = vi.fn();
+    const result = await runner.testRealDelay(synthetic(2), createDefaultSettings(), progress);
+    expect(result.map((entry) => entry.error)).toEqual(['core unavailable', 'core unavailable']);
+    expect(progress).toHaveBeenCalledTimes(2);
+  });
+});

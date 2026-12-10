@@ -1,0 +1,25 @@
+{
+  "name": "prismflow",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cross-platform (Windows + Android) open-source multi-protocol proxy client powered by sing-box.",
+  "license": "GPL-3.0-or-later",
+  "workspaces": [
+    "packages/core",
+    "packages/ui",
+    "apps/desktop"
+  ],
+  "scripts": {
+    "dev:ui": "npm --workspace=@prismflow/ui run dev",
+    "dev:desktop": "npm --workspace=@prismflow/desktop run dev",
+    "build:core": "npm --workspace=@prismflow/core run build",
+    "build:ui": "npm --workspace=@prismflow/ui run build",
+    "build:desktop": "npm --workspace=@prismflow/desktop run build",
+    "build": "npm run build:core && npm run build:ui && npm run build:desktop",
+    "typecheck": "npm --workspaces --if-present run typecheck",
+    "test": "npm --workspaces --if-present run test"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

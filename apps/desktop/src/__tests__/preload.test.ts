@@ -1,0 +1,72 @@
+import type { PrismBridge, TestBatchProgress } from '@prismflow/core';
+import { EventEmitter } from 'node:events';
+import { expect, it, vi } from 'vitest';
+import { batchChannel, channel } from '../ipc';
+
+const electron = vi.hoisted(() => ({
+  exposeInMainWorld: vi.fn<(name: string, bridge: PrismBridge) => void>(),
+  invoke: vi.fn<(name: string, ...args: unknown[]) => Promise<unknown>>(),
+  events: undefined as EventEmitter | undefined,
+}));
+vi.mock('electron', () => {
+  const events = new EventEmitter();
+  electron.events = events;
+  return {
+    contextBridge: { exposeInMainWorld: electron.exposeInMainWorld },
+    ipcRenderer: {
+      invoke: electron.invoke,
+      on: events.on.bind(events),
+      removeListener: events.removeListener.bind(events),
+    },
+  };
+});
+
+it('keeps progress scoped per batch and removes progress and telemetry listeners', async () => {
+  const pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+  electron.invoke.mockImplementation((_method, id) => new Promise((resolve, reject) => {
+    pending.set(String(id), { resolve, reject });
+  }));
+  await import('../preload/index');
+  const [name, bridge] = electron.exposeInMainWorld.mock.calls[0];
+  expect(name).toBe('prismBridge');
+  const first = vi.fn();
+  const second = vi.fn();
+  const firstBatch = bridge.testTcping([], 500, 1, first);
+  const secondBatch = bridge.testTcping([], 500, 1, second);
+  const [firstId, secondId] = pending.keys();
+  const count: TestBatchProgress = { kind: 'tcping', completed: 1, total: 1 };
+  const events = electron.events!;
+  events.emit(batchChannel(secondId), {}, count);
+  expect(second).toHaveBeenCalledWith(count);
+  expect(first).not.toHaveBeenCalled();
+
+  pending.get(firstId)?.resolve([]);
+  pending.get(secondId)?.reject(new Error('batch failed'));
+  await expect(firstBatch).resolves.toEqual([]);
+  await expect(secondBatch).rejects.toThrow('batch failed');
+  expect(events.listenerCount(batchChannel(firstId))).toBe(0);
+  expect(events.listenerCount(batchChannel(secondId))).toBe(0);
+
+  const receive = vi.fn();
+  const remove = bridge.onTraffic(receive);
+  const tick = { upBps: 1, downBps: 2, upTotal: 3, downTotal: 4 };
+  events.emit(channel('traffic'), {}, tick);
+  expect(receive).toHaveBeenCalledWith(tick);
+  remove();
+  expect(events.listenerCount(channel('traffic'))).toBe(0);
+});
+
+it('forwards all updater methods to the corresponding IPC channels', async () => {
+  electron.invoke.mockReset().mockResolvedValue(undefined);
+  const repo = 'example/prismflow-test';
+  const url = `https://github.com/${repo}/releases/tag/v0.2.0`;
+  electron.invoke.mockResolvedValueOnce('0.1.0').mockResolvedValueOnce({ releaseUrl: url });
+  await import('../preload/index');
+  const [, bridge] = electron.exposeInMainWorld.mock.calls[0];
+  await expect(bridge.getAppVersion()).resolves.toBe('0.1.0');
+  await expect(bridge.checkAppUpdate(repo)).resolves.toMatchObject({ releaseUrl: url });
+  await expect(bridge.openExternalUrl(url)).resolves.toBeUndefined();
+  expect(electron.invoke.mock.calls).toEqual([
+    [channel('getAppVersion')], [channel('checkAppUpdate'), repo], [channel('openExternalUrl'), url],
+  ]);
+});

@@ -1,0 +1,97 @@
+import type { UpdateCheckResult } from '../types.js';
+
+const versionPattern = /^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const numeric = /^[0-9]+$/;
+
+function parseVersion(version: string) {
+  const match = versionPattern.exec(version);
+  const prerelease = match?.[4]?.split('.');
+  if (!match || match[0] !== version || prerelease?.some((part) => numeric.test(part) && /^0[0-9]/.test(part))) {
+    throw new Error('Invalid semantic version');
+  }
+  return { numbers: match.slice(1, 4), prerelease };
+}
+
+function compareText(a: string, b: string): number {
+  return a === b ? 0 : a > b ? 1 : -1;
+}
+
+function compareNumbers(a: string, b: string): number {
+  return Math.sign(a.length - b.length) || compareText(a, b);
+}
+
+export function compareSemver(a: string, b: string): number {
+  const left = parseVersion(a);
+  const right = parseVersion(b);
+  for (let i = 0; i < left.numbers.length; i++) {
+    const result = compareNumbers(left.numbers[i], right.numbers[i]);
+    if (result) return result;
+  }
+  if (!left.prerelease || !right.prerelease) {
+    return Number(!left.prerelease) - Number(!right.prerelease);
+  }
+  for (let i = 0; i < Math.min(left.prerelease.length, right.prerelease.length); i++) {
+    const x = left.prerelease[i];
+    const y = right.prerelease[i];
+    const xIsNumber = numeric.test(x);
+    const yIsNumber = numeric.test(y);
+    const result = xIsNumber && yIsNumber ? compareNumbers(x, y)
+      : Number(yIsNumber) - Number(xIsNumber) || compareText(x, y);
+    if (result) return result;
+  }
+  return Math.sign(left.prerelease.length - right.prerelease.length);
+}
+
+export function isValidGithubRepo(repo: unknown): repo is string {
+  return typeof repo === 'string' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.exec(repo)?.[0] === repo &&
+    !repo.split('/').some((part) => part === '.' || part === '..');
+}
+
+export function isValidHttpsUrl(url: unknown): url is string {
+  if (typeof url !== 'string' || !/^https:\/\/[^/?#]+/.test(url) ||
+    /[\s\x00-\x1f\x7f\\]|%(?![0-9a-f]{2})/iu.test(url)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(url);
+    const authority = url.slice(8).split(/[/?#]/, 1)[0];
+    return parsed.protocol === 'https:' && !!parsed.hostname && !authority.includes('@');
+  } catch {
+    return false;
+  }
+}
+
+export function applyRuleSetMirror(url: string, mirrorPrefix?: string): string {
+  if (!isValidHttpsUrl(url) || !isValidHttpsUrl(mirrorPrefix) || mirrorPrefix.includes('#')) return url;
+  const separator = /[/=]$/.test(mirrorPrefix) ? '' : '/';
+  const mirrored = mirrorPrefix + separator + url;
+  return isValidHttpsUrl(mirrored) ? mirrored : url;
+}
+
+function isReleaseUrl(url: unknown, prefix: string): url is string {
+  return isValidHttpsUrl(url) && url.startsWith(prefix) && new URL(url).href.startsWith(prefix);
+}
+
+export function parseGithubRelease(json: unknown, currentVersion: string, repo: string): UpdateCheckResult {
+  if (!isValidGithubRepo(repo)) throw new Error('Invalid GitHub repository');
+  const prefix = `https://github.com/${repo}/releases/`;
+  const release = json as Record<string, unknown> | null;
+  if (typeof release?.tag_name !== 'string' || !isReleaseUrl(release.html_url, prefix)) {
+    throw new Error('Invalid GitHub release');
+  }
+  const latestVersion = release.tag_name.replace(/^v/, '');
+  const hasUpdate = compareSemver(release.tag_name, currentVersion) > 0;
+  return {
+    currentVersion, latestVersion, hasUpdate,
+    releaseUrl: release.html_url,
+    releaseNotes: typeof release.body === 'string' ? release.body : '',
+    publishedAt: typeof release.published_at === 'string' ? release.published_at : null,
+    assets: (Array.isArray(release.assets) ? release.assets as unknown[] : []).flatMap((value) => {
+      const asset = value as Record<string, unknown> | null;
+      if (typeof asset?.name !== 'string' || typeof asset.size !== 'number' ||
+        !Number.isSafeInteger(asset.size) || asset.size < 0 ||
+        !isReleaseUrl(asset.browser_download_url, prefix + 'download/')) return [];
+      return [{ name: asset.name, size: asset.size, downloadUrl: asset.browser_download_url }];
+    }),
+  };
+}

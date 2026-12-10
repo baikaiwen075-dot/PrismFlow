@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">PrismFlow</string>
+    <string name="vpn_channel">VPN status</string>
+    <string name="vpn_connecting">Connecting VPN</string>
+    <string name="vpn_connected">VPN connected</string>
+    <string name="vpn_disconnect">Disconnect</string>
+</resources>

@@ -1,0 +1,18 @@
+appId: net.prismflow.desktop
+productName: PrismFlow
+directories:
+  output: release
+files:
+  - dist/**
+  - '!node_modules/**'
+extraResources:
+  - from: ../../packages/ui/dist
+    to: ui
+    filter:
+      - '**/*'
+npmRebuild: false
+win:
+  target:
+    - nsis
+    - zip
+artifactName: ${productName}-${version}-${arch}.${ext}

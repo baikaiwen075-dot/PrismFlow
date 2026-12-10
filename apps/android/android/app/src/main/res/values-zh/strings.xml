@@ -1,0 +1,14 @@
+<resources>
+    <string name="vpn_channel">VPN 状态</string>
+    <string name="vpn_connecting">正在连接...</string>
+    <string name="vpn_connected">已连接</string>
+    <string name="vpn_stop">停止</string>
+    <string name="vpn_restart">服务重启</string>
+    <string name="qr_scan_title">扫描二维码</string>
+    <string name="qr_not_found">未识别到二维码</string>
+    <string name="qr_back">返回</string>
+    <string name="qr_torch">手电筒</string>
+    <string name="qr_gallery">选择图片</string>
+    <string name="qr_gallery_unavailable">无法打开图片选择器</string>
+    <string name="qr_camera_unavailable">相机不可用</string>
+</resources>

@@ -90,5 +90,6 @@ export function createCapacitorBridge(plugin: NativePlugin): PrismBridge {
     closeAllConnections: () => invoke('closeAllConnections'),
     readClipboard: async () => (await invoke<{ text: string }>('readClipboard')).text,
     writeClipboard: (text) => invoke('writeClipboard', { text }),
+    scanNativeQr: async (mode) => (await invoke<{ text: string | null }>('scanNativeQr', { mode })).text,
   }
 }

@@ -1,5 +1,5 @@
 import { build } from 'esbuild';
-import { writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, writeFile } from 'node:fs/promises';
 import { deflateSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
@@ -39,7 +39,23 @@ function pngChunk(type, data) {
   return chunk;
 }
 
-function renderIcon(size, background) {
+function prismSample(x, y) {
+  const cx = Math.max(0, 7 - x, x - 25);
+  const cy = Math.max(0, 7 - y, y - 25);
+  if (cx ** 2 + cy ** 2 > 36) return 0;
+  const distance = Math.abs(x - 16);
+  const outer = y >= 6 && y <= 25 && distance <= (y - 5) * 0.54;
+  const inner = y >= 13 && y <= 21 && distance <= (y - 12) * 0.54;
+  return outer && !inner ? 2 : 1;
+}
+
+function badgeSample(x, y) {
+  const distance = (x - 16) ** 2 + (y - 16) ** 2;
+  if (distance > 14 ** 2) return 0;
+  return distance > 10 ** 2 ? 2 : 1;
+}
+
+function renderIcon(size, background, sample = prismSample) {
   const stride = size * 4 + 1;
   const pixels = Buffer.alloc(size * stride);
   const samples = 4;
@@ -51,14 +67,9 @@ function renderIcon(size, background) {
         for (let sx = 0; sx < samples; sx++) {
           const px = (x + (sx + 0.5) / samples) * 32 / size;
           const py = (y + (sy + 0.5) / samples) * 32 / size;
-          const cx = Math.max(0, 7 - px, px - 25);
-          const cy = Math.max(0, 7 - py, py - 25);
-          if (cx ** 2 + cy ** 2 > 36) continue;
-          covered++;
-          const distance = Math.abs(px - 16);
-          const outer = py >= 6 && py <= 25 && distance <= (py - 5) * 0.54;
-          const inner = py >= 13 && py <= 21 && distance <= (py - 12) * 0.54;
-          if (outer && !inner) white++;
+          const color = sample(px, py);
+          if (color > 0) covered++;
+          if (color === 2) white++;
         }
       }
       if (!covered) continue;
@@ -83,24 +94,33 @@ function renderIcon(size, background) {
   ]);
 }
 
-const sizes = [16, 32, 48, 256];
-const images = sizes.map((size) => renderIcon(size, colors.idle));
-const directory = Buffer.alloc(6 + sizes.length * 16);
-directory.writeUInt16LE(1, 2);
-directory.writeUInt16LE(sizes.length, 4);
-let offset = directory.length;
-for (const [index, size] of sizes.entries()) {
-  const entry = 6 + index * 16;
-  directory[entry] = directory[entry + 1] = size % 256;
-  directory.writeUInt16LE(1, entry + 4);
-  directory.writeUInt16LE(32, entry + 6);
-  directory.writeUInt32LE(images[index].length, entry + 8);
-  directory.writeUInt32LE(offset, entry + 12);
-  offset += images[index].length;
+function renderIco(color) {
+  const sizes = [16, 32, 48, 256];
+  const images = sizes.map((size) => renderIcon(size, color));
+  const directory = Buffer.alloc(6 + sizes.length * 16);
+  directory.writeUInt16LE(1, 2);
+  directory.writeUInt16LE(sizes.length, 4);
+  let offset = directory.length;
+  for (const [index, size] of sizes.entries()) {
+    const entry = 6 + index * 16;
+    directory[entry] = directory[entry + 1] = size % 256;
+    directory.writeUInt16LE(1, entry + 4);
+    directory.writeUInt16LE(32, entry + 6);
+    directory.writeUInt32LE(images[index].length, entry + 8);
+    directory.writeUInt32LE(offset, entry + 12);
+    offset += images[index].length;
+  }
+  return Buffer.concat([directory, ...images]);
 }
 
-await Promise.all([
-  writeFile(new URL('../dist/icon.ico', import.meta.url), Buffer.concat([directory, ...images])),
-  ...Object.entries(colors).map(([state, color]) =>
-    writeFile(new URL(`../dist/icon-${state}.png`, import.meta.url), renderIcon(64, color))),
-]);
+const dist = new URL('../dist/', import.meta.url);
+const icons = new URL('icons/', dist);
+await mkdir(icons, { recursive: true });
+await Promise.all(Object.entries(colors).flatMap(([state, color]) => [
+  writeFile(new URL(`${state}.ico`, icons), renderIco(color)),
+  writeFile(new URL(`icon-${state}.png`, dist), renderIcon(64, color)),
+  ...(state === 'idle' ? [] : [
+    writeFile(new URL(`badge-${state}.png`, dist), renderIcon(16, color, badgeSample)),
+  ]),
+]));
+await copyFile(new URL('idle.ico', icons), new URL('icon.ico', dist));

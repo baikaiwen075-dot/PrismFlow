@@ -182,7 +182,11 @@ export function SettingsView() {
             {select('systemProxyMode', [['clear', 'proxyClear'], ['set', 'proxySet'], ['keep', 'proxyKeep']])}
             {select('tunStack', [['system', 'system'], ['gvisor', 'literal'], ['mixed', 'mixed']])}
             {numeric('tunMtu', settings.tunMtu, 65535)}
-            <div className="settings-status"><span>{t('admin')}</span><span className={'pill ' + (admin ? 'good' : '')}>{admin === undefined ? '—' : t(admin ? 'yes' : 'no')}</span></div>
+            <div className="settings-status wide">
+              <span>{t('admin')}</span><span className={'pill ' + (admin ? 'good' : '')}>{admin === undefined ? '—' : t(admin ? 'yes' : 'no')}</span>
+              {platform === 'windows' && admin === false && bridge.relaunchAsAdmin && <Button disabled={busy}
+                onClick={() => void run(async () => { await bridge.relaunchAsAdmin?.() })}>{t('relaunchAsAdmin')}</Button>}
+            </div>
           </div>
         </Panel>}
         {android && <Panel title={t('perApp')}>

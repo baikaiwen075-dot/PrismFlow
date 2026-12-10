@@ -1,7 +1,8 @@
-import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, shell } from 'electron';
+import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, screen, shell } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   buildSingBoxConfig, isValidHttpsUrl,
@@ -12,42 +13,70 @@ import { batchChannel, channel } from '../ipc';
 import { ClashApiClient } from './services/clashApi';
 import { downloadCore } from './services/coreDownloader';
 import { CoreProcessManager, probeSchema, type LogListener } from './services/coreProcess';
+import {
+  acquireInstanceLock, buildRelaunchAsAdminCommand, hasElevatedTakeoverFlag, shouldYieldToElevatedInstance,
+} from './services/elevation';
 import { createProbeRunner } from './services/probeRunner';
 import { StateStore } from './services/stateStore';
 import { fetchSubscription } from './services/subscriptionFetcher';
-import { resolveTrayColorState, TrayManager } from './services/trayManager';
+import { resolveIconPath, resolveTrayColorState, setWindowStatusIcon, TrayManager } from './services/trayManager';
 import { checkAppUpdate } from './services/updateChecker';
-import { WindowsSystemProxy } from './services/windowsSystemProxy';
+import { runPowerShell, WindowsSystemProxy } from './services/windowsSystemProxy';
 
 app.setName('PrismFlow');
-if (!app.requestSingleInstanceLock()) {
+void startDesktop().catch((error: Error) => {
+  dialog.showErrorBox('PrismFlow', error.message);
   app.quit();
-} else {
-  void app.whenReady().then(runDesktop).catch((error: Error) => {
-    dialog.showErrorBox('PrismFlow', error.message);
+});
+
+async function startDesktop(): Promise<void> {
+  const windows = process.platform === 'win32';
+  const userData = app.getPath('userData');
+  const systemProxy = new WindowsSystemProxy(userData);
+  const currentIsAdmin = windows && await systemProxy.checkAdminPrivileges().catch(() => false);
+  const takeoverElevated = windows && hasElevatedTakeoverFlag(process.argv);
+  const primary = await acquireInstanceLock(
+    (data) => app.requestSingleInstanceLock(data), { elevated: currentIsAdmin, takeoverElevated },
+  );
+  if (!primary) {
     app.quit();
-  });
+    return;
+  }
+  await runDesktop(userData, systemProxy, windows, currentIsAdmin);
 }
 
-async function runDesktop(): Promise<void> {
-  const userData = app.getPath('userData');
+async function runDesktop(
+  userData: string, systemProxy: WindowsSystemProxy, windows: boolean, currentIsAdmin: boolean,
+): Promise<void> {
+  let window: BrowserWindow | undefined;
+  let takeoverRequested = false;
+  let shutdownReady = false;
+  let captureInProgress: Promise<string[]> | undefined;
+  let elevationInProgress: Promise<void> | undefined;
+  const shutdown = new AbortController();
+  app.on('second-instance', (_event, commandLine, _workingDirectory, additionalData) => {
+    if (windows && shouldYieldToElevatedInstance(currentIsAdmin, commandLine, additionalData)) {
+      takeoverRequested = true;
+      if (shutdownReady) app.quit();
+    } else if (!takeoverRequested) {
+      show();
+    }
+  });
+  await app.whenReady();
+
   const runtime = join(userData, 'runtime');
   const executable = join(userData, 'bin', 'sing-box.exe');
-  const windows = process.platform === 'win32';
   const store = new StateStore(userData);
-  const systemProxy = new WindowsSystemProxy(userData);
   await mkdir(runtime, { recursive: true });
   if (windows) await systemProxy.restore();
 
   const platform: NativePlatform = windows ? 'windows' : process.platform === 'darwin' ? 'macos' : 'linux';
-  let window: BrowserWindow | undefined;
   let tray: TrayManager | undefined;
   let saved = await store.load();
   let activeSystemProxy: SystemProxyMode = saved.settings.systemProxyMode;
   let activeTun = saved.settings.tunEnabled;
   let telemetry: AbortController | undefined;
   let clash: ClashApiClient | undefined;
-  const shutdown = new AbortController();
   let exiting = false;
   let downloading = false;
   let pending = Promise.resolve();
@@ -74,12 +103,34 @@ async function runDesktop(): Promise<void> {
     }).catch(report);
   });
   const probes = createProbeRunner(executable, runtime, async () => probeSchema(await core.getCoreVersion()));
+  app.on('before-quit', (event) => {
+    if (exiting) return;
+    event.preventDefault();
+    if (shutdown.signal.aborted) return;
+    shutdown.abort();
+    void (async () => {
+      const results = await Promise.allSettled([probes.cancelTests(), pending, store.flush()]);
+      const stopped = await Promise.allSettled([stop()]);
+      for (const result of [...results, ...stopped]) if (result.status === 'rejected') report(result.reason);
+      tray?.destroy();
+      exiting = true;
+      app.quit();
+    })();
+  });
+  shutdownReady = true;
+  if (takeoverRequested) {
+    app.quit();
+    return;
+  }
   await core.getCoreVersion().catch(report);
+  if (shutdown.signal.aborted) return;
 
   function refreshTray(): void {
     const status = core.getCoreStatus();
     const colorState = resolveTrayColorState(status.running, activeSystemProxy, activeTun);
-    if (windows && tray && window && !window.isDestroyed()) window.setIcon(tray.getWindowIcon(colorState));
+    if (windows && window && !window.isDestroyed()) {
+      setWindowStatusIcon(window, colorState, saved.settings.language);
+    }
     tray?.update(
       status,
       saved.settings.routingMode,
@@ -190,10 +241,21 @@ async function runDesktop(): Promise<void> {
   };
 
   function show(): void {
-    if (!window || window.isDestroyed()) return;
+    if (!window || window.isDestroyed() || captureInProgress || shutdown.signal.aborted) return;
     if (window.isMinimized()) window.restore();
     window.show();
     window.focus();
+  }
+
+  async function captureScreens(sourceWindow: BrowserWindow): Promise<string[]> {
+    sourceWindow.hide();
+    await delay(220);
+    const thumbnailSize = screen.getAllDisplays().reduce((size, display) => ({
+      width: Math.min(3840, Math.max(size.width, Math.round(display.size.width * display.scaleFactor))),
+      height: Math.min(2160, Math.max(size.height, Math.round(display.size.height * display.scaleFactor))),
+    }), { width: 1, height: 1 });
+    const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize });
+    return sources.filter(({ thumbnail }) => !thumbnail.isEmpty()).map(({ thumbnail }) => thumbnail.toDataURL());
   }
 
   type IpcMethods = Omit<PrismBridge, 'onLog' | 'onTraffic' | 'testTcping' | 'testRealDelay' | 'testDownloadSpeed'>;
@@ -215,7 +277,24 @@ async function runDesktop(): Promise<void> {
     fetchSubscription,
     cancelTests: () => probes.cancelTests(),
     setSystemProxy: (...args) => queue(() => applySystemProxy(...args)),
-    checkAdminPrivileges: async () => windows && await systemProxy.checkAdminPrivileges(),
+    checkAdminPrivileges: async () => currentIsAdmin,
+    ...(windows ? {
+      relaunchAsAdmin: async () => {
+        if (currentIsAdmin) return;
+        elevationInProgress ??= runPowerShell(
+          buildRelaunchAsAdminCommand(process.execPath, process.argv.slice(1), process.cwd()),
+        ).then(() => app.quit()).finally(() => { elevationInProgress = undefined; });
+        await elevationInProgress;
+      },
+      captureScreenQrImages: async () => {
+        if (!window || window.isDestroyed()) return [];
+        captureInProgress ??= captureScreens(window).finally(() => {
+          captureInProgress = undefined;
+          show();
+        });
+        return captureInProgress;
+      },
+    } : {}),
     downloadCore: (version) => queue(async () => {
       if (core.getCoreStatus().running) throw new Error('Disconnect before updating sing-box');
       downloading = true;
@@ -278,7 +357,7 @@ async function runDesktop(): Promise<void> {
   window = new BrowserWindow({
     width: 1200, height: 820, minWidth: 360, minHeight: 480,
     autoHideMenuBar: true,
-    icon: join(__dirname, 'icon-idle.png'),
+    icon: resolveIconPath('idle'),
     backgroundColor: '#efeff4',
     webPreferences: {
       preload: join(__dirname, 'preload.cjs'),
@@ -334,23 +413,7 @@ async function runDesktop(): Promise<void> {
     quit: () => app.quit(),
   });
   refreshTray();
-  app.on('second-instance', show);
   app.on('activate', show);
-
-  app.on('before-quit', (event) => {
-    if (exiting) return;
-    event.preventDefault();
-    if (shutdown.signal.aborted) return;
-    shutdown.abort();
-    void (async () => {
-      const results = await Promise.allSettled([probes.cancelTests(), pending, store.flush()]);
-      const stopped = await Promise.allSettled([stop()]);
-      for (const result of [...results, ...stopped]) if (result.status === 'rejected') report(result.reason);
-      tray?.destroy();
-      exiting = true;
-      app.quit();
-    })();
-  });
   process.once('SIGINT', () => app.quit());
   process.once('SIGTERM', () => app.quit());
   process.once('uncaughtException', (error) => {

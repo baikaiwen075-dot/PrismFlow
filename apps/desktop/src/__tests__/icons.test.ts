@@ -1,0 +1,53 @@
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { inflateSync } from 'node:zlib';
+import { expect, it } from 'vitest';
+
+const dist = new URL('../../dist/', import.meta.url);
+const colors = {
+  idle: [0x00, 0x7a, 0xff],
+  core: [0x34, 0xc7, 0x59],
+  proxy: [0xff, 0x3b, 0x30],
+  tun: [0xaf, 0x52, 0xde],
+};
+
+function rgba(png: Buffer, width: number, x: number, y: number): number[] {
+  // The generator writes one IDAT chunk and uses PNG filter type 0.
+  expect(png.toString('ascii', 37, 41)).toBe('IDAT');
+  const pixels = inflateSync(png.subarray(41, 41 + png.readUInt32BE(33)));
+  const offset = y * (1 + 4 * width) + 1 + x * 4;
+  return [...pixels.subarray(offset, offset + 4)];
+}
+
+it('builds four state ICOs with valid 16, 32, 48 and 256 px PNG frames and three overlay badges', () => {
+  execFileSync(process.execPath, [fileURLToPath(new URL('../../scripts/build.mjs', import.meta.url))], {
+    windowsHide: true,
+  });
+  for (const [state, color] of Object.entries(colors)) {
+    const ico = readFileSync(new URL('icons/' + state + '.ico', dist));
+    expect([...ico.subarray(0, 6)]).toEqual([0, 0, 1, 0, 4, 0]);
+    let end = 6 + 4 * 16;
+    for (const [index, size] of [16, 32, 48, 256].entries()) {
+      const entry = 6 + index * 16;
+      expect([...ico.subarray(entry, entry + 8)]).toEqual([size % 256, size % 256, 0, 0, 1, 0, 32, 0]);
+      const length = ico.readUInt32LE(entry + 8);
+      const offset = ico.readUInt32LE(entry + 12);
+      expect(offset).toBe(end);
+      end += length;
+      const png = ico.subarray(offset, end);
+      expect(png.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+      expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([size, size]);
+      expect(rgba(png, size, size / 4, size / 4)).toEqual([...color, 255]);
+    }
+    expect(end).toBe(ico.length);
+    if (state === 'idle') {
+      expect(readFileSync(new URL('icon.ico', dist)).equals(ico)).toBe(true);
+    } else {
+      const badge = readFileSync(new URL('badge-' + state + '.png', dist));
+      expect([badge.readUInt32BE(16), badge.readUInt32BE(20)]).toEqual([16, 16]);
+      expect(rgba(badge, 16, 8, 8)).toEqual([...color, 255]);
+      expect(rgba(badge, 16, 2, 8)).toEqual([255, 255, 255, 255]);
+    }
+  }
+}, 15_000);

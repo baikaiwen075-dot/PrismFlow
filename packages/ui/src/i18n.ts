@@ -9,6 +9,7 @@ const messages = {
   portInUse: ['端口已被其他程序占用（如 v2rayN），请先关闭冲突程序或在「设置」中修改端口', 'Port is already in use (e.g. by v2rayN). Close the conflicting app or change the port in Settings'],
   coreMissing: ['未找到 sing-box 内核，请先到「设置」页下载安装', 'sing-box core not found. Download it in Settings first'],
   adminRequired: ['开启 TUN 模式需要以管理员身份运行 PrismFlow', 'Run PrismFlow as Administrator to enable TUN mode'],
+  relaunchAsAdmin: ['以管理员身份重启', 'Restart as Administrator'],
   saveFailed: ['未能保存数据，请重试。', 'Could not save changes. Please try again.'],
   connect: ['连接', 'Connect'], disconnect: ['断开连接', 'Disconnect'], connected: ['已连接', 'Connected'],
   disconnected: ['未连接', 'Disconnected'], selectNode: ['选择节点', 'Select node'], noNode: ['暂无选定节点', 'No node selected'],

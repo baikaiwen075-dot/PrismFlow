@@ -1,4 +1,5 @@
-import { Menu, nativeImage, Tray } from 'electron';
+import { app, Menu, nativeImage, Tray, type BrowserWindow } from 'electron';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AppSettings, CoreStatus, RoutingMode, SystemProxyMode } from '@prismflow/core';
 
@@ -54,17 +55,41 @@ export function resolveTrayColorState(
   return 'core';
 }
 
-function loadIcon(state: TrayColorState) {
-  return nativeImage.createFromPath(join(__dirname, `icon-${state}.png`));
+export function resolveIconPath(state: TrayColorState): string {
+  if (process.platform === 'win32') {
+    const filename = `${state}.ico`;
+    const candidates = [
+      join(app.isPackaged ? process.resourcesPath : __dirname, 'icons', filename),
+      join(app.getAppPath(), 'dist', 'icons', filename),
+    ];
+    const icoPath = candidates.find((path) => existsSync(path));
+    if (icoPath) return icoPath;
+  }
+  return join(__dirname, `icon-${state}.png`);
+}
+
+export function setWindowStatusIcon(
+  window: BrowserWindow,
+  state: TrayColorState,
+  language: AppSettings['language'],
+): void {
+  window.setIcon(resolveIconPath(state));
+  if (state === 'idle') {
+    window.setOverlayIcon(null, '');
+  } else {
+    const labels = trayText[language === 'en-US' ? 'en-US' : 'zh-CN'];
+    const label = state === 'tun' ? labels.modeTun : state === 'proxy' ? labels.modeProxy : labels.modeCore;
+    window.setOverlayIcon(nativeImage.createFromPath(join(__dirname, `badge-${state}.png`)), label);
+  }
 }
 
 export class TrayManager {
   private readonly tray: Tray;
   private readonly icons: Record<TrayColorState, Electron.NativeImage> = {
-    idle: loadIcon('idle'),
-    core: loadIcon('core'),
-    proxy: loadIcon('proxy'),
-    tun: loadIcon('tun'),
+    idle: nativeImage.createFromPath(resolveIconPath('idle')),
+    core: nativeImage.createFromPath(resolveIconPath('core')),
+    proxy: nativeImage.createFromPath(resolveIconPath('proxy')),
+    tun: nativeImage.createFromPath(resolveIconPath('tun')),
   };
 
   constructor(private readonly actions: TrayActions) {
@@ -111,8 +136,6 @@ export class TrayManager {
       { label: labels.quit, click: () => this.actions.quit() },
     ]));
   }
-
-  getWindowIcon(state: TrayColorState): Electron.NativeImage { return this.icons[state]; }
 
   destroy(): void { this.tray.destroy(); }
 }

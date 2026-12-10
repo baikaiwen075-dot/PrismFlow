@@ -5,14 +5,16 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.drawable.Icon
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.service.quicksettings.TileService
-import android.content.ComponentName
 import android.util.AtomicFile
 import org.json.JSONArray
 import org.json.JSONObject
@@ -20,6 +22,7 @@ import org.prismflow.app.LibboxAdapter.call
 import java.io.Closeable
 import java.io.File
 import java.io.FileNotFoundException
+import java.util.Locale
 import java.util.concurrent.Executors
 
 internal fun Context.readJson(name: String): JSONObject? {
@@ -56,22 +59,26 @@ class ProxyVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val request = intent?.getStringExtra("request").orEmpty()
-        val stopping = intent?.action != START
-        if (!stopping) startForeground(NOTIFICATION, notification(false))
+        val starting = intent?.action == START || intent?.action == RESTART
+        if (starting) startForeground(NOTIFICATION, notification(false))
         worker.execute {
             var status = JSONObject().put("running", false)
             try {
                 closeCore()
-                if (!stopping) {
+                if (starting) {
                     check(prepare(this) == null)
                     val session = checkNotNull(readJson(SESSION))
+                    val nodeName = session.optString("nodeName")
+                    val language = session.optString("language")
+                    val notifications = getSystemService(NotificationManager::class.java)
+                    notifications.notify(NOTIFICATION, notification(false, nodeName, language))
                     val config = session.getString("configJson")
                     perApp = session.getJSONObject("perApp")
                     core = LibboxAdapter.start(this, config, this)
                     check(tunnel != null) { "A TUN inbound is required" }
                     status = JSONObject().put("running", true).put("pid", Process.myPid())
                         .put("nodeId", session.getString("nodeId")).put("startedAt", System.currentTimeMillis())
-                    getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(true))
+                    notifications.notify(NOTIFICATION, notification(true, nodeName, language))
                 }
             } catch (_: Throwable) {
                 closeCore()
@@ -91,14 +98,22 @@ class ProxyVpnService : VpnService() {
         TileService.requestListeningState(this, ComponentName(this, ProxyTileService::class.java))
     }
 
-    private fun notification(connected: Boolean): Notification {
+    private fun notification(connected: Boolean, nodeName: String = "", language: String = ""): Notification {
+        val labels = if (language.isBlank()) this else {
+            val locale = if (language.startsWith("zh", ignoreCase = true)) Locale.SIMPLIFIED_CHINESE else Locale.US
+            createConfigurationContext(Configuration(resources.configuration).apply { setLocale(locale) })
+        }
+        val actionFlags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val stop = PendingIntent.getService(this, 1, command(this, STOP), PendingIntent.FLAG_IMMUTABLE)
+        val stop = PendingIntent.getService(this, 1, command(this, STOP), actionFlags)
+        val restart = PendingIntent.getForegroundService(this, 2, command(this, RESTART), actionFlags)
+        val actionIcon = Icon.createWithResource(this, R.drawable.ic_prism)
         return Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_prism)
-            .setContentTitle(getString(R.string.app_name))
-            .setContentText(getString(if (connected) R.string.vpn_connected else R.string.vpn_connecting))
+            .setContentTitle(nodeName.ifBlank { getString(R.string.app_name) })
+            .setContentText(labels.getString(if (connected) R.string.vpn_connected else R.string.vpn_connecting))
             .setContentIntent(open).setOngoing(true)
-            .addAction(Notification.Action.Builder(null, getString(R.string.vpn_disconnect), stop).build())
+            .addAction(Notification.Action.Builder(actionIcon, labels.getString(R.string.vpn_stop), stop).build())
+            .addAction(Notification.Action.Builder(actionIcon, labels.getString(R.string.vpn_restart), restart).build())
             .build()
     }
 
@@ -170,6 +185,7 @@ class ProxyVpnService : VpnService() {
         private const val NOTIFICATION = 1
         internal const val START = "org.prismflow.app.START"
         internal const val STOP = "org.prismflow.app.STOP"
+        internal const val RESTART = "org.prismflow.app.RESTART"
         internal const val STATUS_CHANGED = "org.prismflow.app.STATUS"
         internal const val LOG = "org.prismflow.app.LOG"
         internal const val SESSION = "vpn-session.json"

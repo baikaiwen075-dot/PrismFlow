@@ -46,15 +46,30 @@ export function createDefaultScenarioRules(): ScenarioRule[] {
     {
       presetKey: 'ai', name: 'AI 工具（OpenAI / Claude / Gemini）',
       ruleSetUrls: ['openai', 'anthropic', 'google-gemini'].map(geosite),
-      extraDomainSuffixes: ['chatgpt.com', 'openai.com', 'claude.ai', 'anthropic.com', 'gemini.google.com',
-        'aistudio.google.com', 'perplexity.ai'],
+      extraDomainSuffixes: [
+        'openai.com', 'chatgpt.com', 'oaistatic.com', 'oaiusercontent.com', 'auth0.com', 'sora.com',
+        'anthropic.com', 'claude.ai', 'claude.com', 'claudeusercontent.com', 'intercom.io', 'intercomcdn.com',
+        'statsig.com', 'featuregates.org',
+        'gemini.google.com', 'aistudio.google.com', 'generativelanguage.googleapis.com', 'makersuite.google.com',
+        'deepmind.com', 'deepmind.google', 'notebooklm.google.com', 'labs.google',
+        'proactivebackend-pa.googleapis.com', 'alkalimakersuite-pa.clients6.google.com',
+        'perplexity.ai', 'x.ai', 'grok.com', 'mistral.ai', 'cursor.com', 'cursor.sh', 'cursor-cdn.com',
+        'poe.com', 'copilot.microsoft.com', 'challenges.cloudflare.com',
+      ],
     },
     { presetKey: 'youtube', name: 'YouTube 影音', ruleSetUrls: [geosite('youtube')] },
     { presetKey: 'streaming', name: '流媒体（Netflix / Disney+ / Spotify）',
       ruleSetUrls: ['netflix', 'disney', 'spotify'].map(geosite) },
-    { presetKey: 'github', name: 'GitHub 与开发服务', ruleSetUrls: [geosite('github')] },
+    {
+      presetKey: 'github', name: 'GitHub 与开发服务', ruleSetUrls: [geosite('github')],
+      extraDomainSuffixes: [
+        'npmjs.org', 'npmjs.com', 'registry.npmjs.org', 'pypi.org', 'files.pythonhosted.org',
+        'docker.io', 'docker.com', 'ghcr.io', 'gcr.io', 'crates.io',
+      ],
+    },
     { presetKey: 'telegram', name: 'Telegram', ruleSetUrls: [geosite('telegram'),
       'https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-telegram.srs'] },
+    { presetKey: 'google', name: 'Google 服务（搜索 / 账号登录）', ruleSetUrls: [geosite('google')] },
   ] as const satisfies ReadonlyArray<Omit<ScenarioRule, 'id' | 'priority' | 'target' | 'enabled'>>;
   return presets.map((preset, index) => ({
     ...preset, id: preset.presetKey, enabled: false, target: { type: 'proxy' }, priority: index + 1,

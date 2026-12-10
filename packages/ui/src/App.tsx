@@ -42,9 +42,10 @@ function Navigation({ page, go, collapsed = false, compact = false }: {
 type Page = (typeof navigation)[number]['key']
 
 function Shell() {
-  const { platform, status, active, ready, loadError, initialize, notice, setNotice, t } = usePrism()
+  const { platform, status, active, ready, loadError, initialize, notice, setNotice, t, bridge, busy, run } = usePrism()
   const [page, go] = useState<Page>('dashboard')
   const [collapsed, setCollapsed] = useState(false)
+  const showAdminAction = notice?.key === 'adminRequired' && platform === 'windows' && bridge.relaunchAsAdmin
 
   if (!ready) return <div className="loading">
     <Empty title={t(loadError ? 'failed' : 'loading')}>
@@ -95,9 +96,14 @@ function Shell() {
       </main>
     </div>
     <nav className="mobile-nav" aria-label="PrismFlow"><Navigation page={page} go={go} compact /></nav>
-    {notice && <div className={'toast ' + (notice.error ? 'toast-error' : '')} role={notice.error ? 'alert' : 'status'}>
+    {notice && <div className={'toast' + (notice.error ? ' toast-error' : '') + (showAdminAction ? ' toast-with-action' : '')}
+      role={notice.error ? 'alert' : 'status'}>
       {notice.error && <CircleAlert size={16} />}
-      <span>{t(notice.key)}{notice.detail ? ` · ${notice.detail}` : ''}</span>
+      <div className="toolbar toast-content">
+        <span>{t(notice.key)}{notice.detail ? ` · ${notice.detail}` : ''}</span>
+        {showAdminAction && <Button className="toast-action" disabled={busy}
+          onClick={() => void run(async () => { await bridge.relaunchAsAdmin?.() })}>{t('relaunchAsAdmin')}</Button>}
+      </div>
       <Button className="icon-button" title={t('close')} aria-label={t('close')} onClick={() => setNotice(undefined)}><X /></Button>
     </div>}
   </div>

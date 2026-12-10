@@ -1,5 +1,9 @@
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { createDefaultScenarioRules, createDefaultSettings } from '../defaults.js';
+import { createDefaultScenarioRules, createDefaultSettings, createInitialState, normalizePersistedState } from '../defaults.js';
 import {
   buildOutboundFromNode, buildProbeBatchConfig, buildSingBoxConfig, SingBoxAdapter,
 } from '../singbox/compiler.js';
@@ -39,6 +43,82 @@ function scenario(id: string, input: Partial<ScenarioRule> = {}): ScenarioRule {
     ruleSetUrls: [], extraDomainSuffixes: [`${id}.example`], target: { type: 'proxy' }, ...input,
   };
 }
+
+function multiNodeOptions(): SingBoxConfigOptions {
+  const secondary: ProxyNode = { ...proxy, id: 'secondary', server: 'secondary.example.com' };
+  const media: ProxyNode = { ...proxy, id: 'media', server: 'media.example.com' };
+  const scenarios = createDefaultScenarioRules()
+    .filter(({ presetKey }) => ['ai', 'google', 'youtube', 'github'].includes(presetKey))
+    .map((preset): ScenarioRule => ({
+      ...preset, enabled: true,
+      target: { type: 'node', nodeId: preset.presetKey === 'youtube' ? media.id : secondary.id },
+    }));
+  return configOptions({ bypassChina: true, blockAds: true }, {
+    schema: 'modern', platform: 'windows', nodes: [proxy, secondary, media], scenarios,
+  });
+}
+
+describe('split DNS', () => {
+  it('routes the China geosite to direct DNS after AI domains and keeps the remote DoH default', () => {
+    const options = multiNodeOptions();
+    const config = buildSingBoxConfig(options);
+    expect(config.dns).toMatchObject({
+      independent_cache: true,
+      strategy: 'prefer_ipv4',
+      final: 'dns-remote',
+      servers: expect.arrayContaining([expect.objectContaining({
+        tag: 'dns-remote', type: 'https', detour: 'proxy',
+      })]),
+      rules: [
+        { domain: ['localhost'], domain_suffix: ['.localhost', '.local', '.lan', '.home.arpa'], action: 'route', server: 'dns-local' },
+        {
+          domain_suffix: options.scenarios!.find(({ presetKey }) => presetKey === 'ai')!.extraDomainSuffixes,
+          action: 'route', server: 'dns-remote',
+        },
+        { rule_set: ['china-geosite'], action: 'route', server: 'dns-direct' },
+      ],
+    });
+    expect(config.route).toHaveProperty('rule_set', expect.arrayContaining([
+      expect.objectContaining({ tag: 'china-geosite', url: expect.stringMatching(/\/geosite-cn\.srs$/) }),
+      expect.objectContaining({ url: expect.stringMatching(/\/geoip-cn\.srs$/) }),
+    ]));
+    expect(config.outbounds).toHaveLength(4);
+  });
+
+  it('uses the registered tag after mirroring and leaves GeoIP in traffic routing', () => {
+    const config = buildSingBoxConfig(configOptions({
+      bypassChina: true, fakeIpEnabled: true, bypassLan: false,
+      chinaRuleSetUrls: ['https://example.com/geosite-cn.srs', 'https://example.com/geoip-cn.srs'],
+      ruleSetMirrorPrefix: 'https://example.net/mirror/',
+    }, { schema: 'modern' }));
+    const { rule_set: [{ tag: geosite }, { tag: geoip }] } = config.route as { rule_set: { tag: string }[] };
+    expect(config.route).toHaveProperty('rules.1.rule_set', [geosite, geoip]);
+    expect(config.dns).toHaveProperty('rules', [
+      { rule_set: [geosite], action: 'route', server: 'dns-direct' },
+      { query_type: ['A', 'AAAA'], action: 'route', server: 'dns-fakeip' },
+    ]);
+  });
+});
+
+const singBox = process.env.APPDATA && ['PrismFlow', 'PrismProxy']
+  .map((app) => join(process.env.APPDATA!, app, 'bin', 'sing-box.exe'))
+  .find((executable) => existsSync(executable) && /^sing-box version 1\.14\.8\r?$/m.test(
+    spawnSync(executable, ['version'], { encoding: 'utf8', windowsHide: true, timeout: 5000 }).stdout ?? '',
+  ));
+
+it.skipIf(!singBox)('validates the compiled multi-node config with real sing-box 1.14.8 check -c', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'prismflow-config-check-'));
+  try {
+    const configPath = join(directory, 'config.json');
+    writeFileSync(configPath, JSON.stringify(buildSingBoxConfig(multiNodeOptions())));
+    const check = spawnSync(singBox!, ['check', '-c', configPath], {
+      cwd: directory, encoding: 'utf8', windowsHide: true, timeout: 5000,
+    });
+    expect(check.status, check.error?.message ?? check.stderr).toBe(0);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}, 10_000);
 
 describe('buildOutboundFromNode', () => {
   const cases: Array<[ProxyNode, Record<string, unknown>]> = [
@@ -336,16 +416,39 @@ describe('scenario routing', () => {
     peerPublicKey: Buffer.alloc(32, 2).toString('base64'), preSharedKey: undefined,
   };
 
-  it('installs five disabled curated presets and compiles all of them when enabled', () => {
+  it('installs six disabled curated presets and compiles all of them when enabled', () => {
     const scenarios = createDefaultScenarioRules();
-    expect(scenarios.map(({ presetKey }) => presetKey)).toEqual(['ai', 'youtube', 'streaming', 'github', 'telegram']);
+    expect(scenarios.map(({ presetKey }) => presetKey)).toEqual(['ai', 'youtube', 'streaming', 'github', 'telegram', 'google']);
     expect(scenarios.every(({ enabled, target }) => !enabled && target.type === 'proxy')).toBe(true);
-    expect(scenarios.map(({ ruleSetUrls }) => ruleSetUrls.length)).toEqual([3, 1, 3, 1, 2]);
+    expect(scenarios.map(({ ruleSetUrls }) => ruleSetUrls.length)).toEqual([3, 1, 3, 1, 2, 1]);
     expect(buildSingBoxConfig(configOptions({}, { scenarios })).route).not.toHaveProperty('rule_set');
     const active = scenarios.map((item) => ({ ...item, enabled: true }));
     const config = buildSingBoxConfig(configOptions({}, { scenarios: active }));
-    expect(config.route).toHaveProperty('rule_set.length', 10);
+    expect(config.route).toHaveProperty('rule_set.length', 11);
     expect(config.experimental).toHaveProperty('cache_file', { enabled: true });
+  });
+
+  it('preserves saved scenarios while providing expanded AI, Google and developer defaults', () => {
+    const defaults = createDefaultScenarioRules();
+    const ai = defaults.find(({ presetKey }) => presetKey === 'ai')!;
+    expect(ai.extraDomainSuffixes).toEqual(expect.arrayContaining([
+      'openai.com', 'chatgpt.com', 'oaistatic.com', 'oaiusercontent.com', 'auth0.com', 'sora.com',
+      'anthropic.com', 'claude.ai', 'claude.com', 'claudeusercontent.com', 'intercom.io', 'intercomcdn.com',
+      'statsig.com', 'featuregates.org',
+      'gemini.google.com', 'aistudio.google.com', 'generativelanguage.googleapis.com', 'makersuite.google.com',
+      'deepmind.com', 'deepmind.google', 'notebooklm.google.com', 'labs.google',
+      'proactivebackend-pa.googleapis.com', 'alkalimakersuite-pa.clients6.google.com',
+      'perplexity.ai', 'x.ai', 'grok.com', 'mistral.ai', 'cursor.com', 'cursor.sh', 'cursor-cdn.com',
+      'poe.com', 'copilot.microsoft.com', 'challenges.cloudflare.com',
+    ]));
+    expect(defaults.find(({ presetKey }) => presetKey === 'google')?.ruleSetUrls)
+      .toEqual(['https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-google.srs']);
+    expect(defaults.find(({ presetKey }) => presetKey === 'github')?.extraDomainSuffixes).toEqual([
+      'npmjs.org', 'npmjs.com', 'registry.npmjs.org', 'pypi.org', 'files.pythonhosted.org',
+      'docker.io', 'docker.com', 'ghcr.io', 'gcr.io', 'crates.io',
+    ]);
+    const saved = [{ ...ai, enabled: true, extraDomainSuffixes: ['custom.example'] }, scenario('custom')];
+    expect(normalizePersistedState({ ...createInitialState(), scenarios: saved }).scenarios).toEqual(saved);
   });
 
   it('reuses the main outbound and WireGuard endpoint across targets and shares one urltest group', () => {

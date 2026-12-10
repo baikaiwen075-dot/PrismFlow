@@ -10,8 +10,9 @@ export { buildOutboundFromNode } from './outbound.js';
 
 const LOOPBACK = '127.0.0.1';
 const TUN_TAG = 'tun-in';
+const CHINA_GEOSITE_URL = 'https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs';
 const CHINA_RULE_SETS = [
-  'https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs',
+  CHINA_GEOSITE_URL,
   'https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs',
 ];
 const AD_RULE_SETS = [
@@ -163,19 +164,21 @@ function buildRouting(
     routeRules.push({ inbound: TUN_TAG, action: 'sniff' }, { protocol: 'dns', ...hijackDns });
   }
   routeRules.push({ port: 53, ...hijackDns });
+  let chinaDnsTags: string[] = [];
+  const aiDomains = new Set<string>();
   const ruleSets = new Map<string, Record<string, unknown> & { tag: string }>();
-  function tagsFor(urls: unknown): string[] {
+  function tagsFor(urls: unknown, match?: (source: URL) => boolean): string[] {
     const tags = new Set<string>();
     if (!Array.isArray(urls)) return [];
     for (const input of urls) {
       if (!isValidHttpsUrl(input)) continue;
       const source = new URL(input);
-      if (!source.pathname.toLowerCase().endsWith('.srs') || source.hash) continue;
+      if (!source.pathname.toLowerCase().endsWith('.srs') || source.hash || (match && !match(source))) continue;
       const url = applyRuleSetMirror(source.href, settings.ruleSetMirrorPrefix);
       let entry = ruleSets.get(url);
       if (!entry) {
         entry = {
-          type: 'remote', format: 'binary', tag: ruleSetTag(url), url,
+          type: 'remote', format: 'binary', tag: url === CHINA_GEOSITE_URL ? 'china-geosite' : ruleSetTag(url), url,
           download_detour: 'proxy', update_interval: '1d',
         };
         ruleSets.set(url, entry);
@@ -209,19 +212,25 @@ function buildRouting(
       const tags = tagsFor(scenario.ruleSetUrls);
       const domains = [...new Set(scenario.extraDomainSuffixes?.map((domain) => domain.trim()).filter(Boolean))];
       if (!tags.length && !domains.length) continue;
+      if (scenario.presetKey === 'ai') domains.forEach((domain) => aiDomains.add(domain));
       const action = targets.scenarioAction(scenario.target);
       if (tags.length) routeRules.push({ rule_set: tags, ...action });
       if (domains.length) routeRules.push({ domain_suffix: domains, ...action });
     }
-    if (settings.bypassChina) addPreset(settings.chinaRuleSetUrls ?? CHINA_RULE_SETS, routeTo('direct'));
+    if (settings.bypassChina) {
+      const urls = settings.chinaRuleSetUrls ?? CHINA_RULE_SETS;
+      addPreset(urls, routeTo('direct'));
+      chinaDnsTags = tagsFor(urls, (source) => source.pathname.toLowerCase().endsWith('/geosite-cn.srs'));
+    }
   }
-  return {
+  const route = {
     rules: routeRules,
     final: settings.routingMode === 'direct' ? 'direct' : 'proxy',
     ...(ruleSets.size ? { rule_set: [...ruleSets.values()] } : {}),
     ...(settings.tunEnabled && platform !== 'android' ? { auto_detect_interface: true } : {}),
     ...(modern ? { default_domain_resolver: 'dns-direct' } : {}),
   };
+  return { route, chinaDnsTags, aiDomains: [...aiDomains] };
 }
 
 /** Defaults to the 1.11 schema. Select modern for 1.13+ cores. */
@@ -249,10 +258,10 @@ export function buildSingBoxConfig(options: SingBoxConfigOptions): Record<string
   outbounds.push({ type: 'direct', tag: 'direct' });
   if (!modern) outbounds.push({ type: 'block', tag: 'block' }, { type: 'dns', tag: 'dns-out' });
   const { routingMode } = settings;
-  const route = buildRouting(options, targets);
+  const { route, chinaDnsTags, aiDomains } = buildRouting(options, targets);
   return {
     log: { level: 'info', timestamp: true },
-    dns: buildDnsConfig(options),
+    dns: buildDnsConfig(options, chinaDnsTags, aiDomains),
     inbounds,
     outbounds,
     ...(endpoints.length ? { endpoints } : {}),

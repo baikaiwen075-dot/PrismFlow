@@ -70,3 +70,19 @@ it('forwards all updater methods to the corresponding IPC channels', async () =>
     [channel('getAppVersion')], [channel('checkAppUpdate'), repo], [channel('openExternalUrl'), url],
   ]);
 });
+
+it('forwards Windows elevation and screen capture to the corresponding IPC channels', async () => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  try {
+    vi.resetModules();
+    electron.invoke.mockReset().mockResolvedValueOnce(undefined).mockResolvedValueOnce(['data:image/png;base64,AAAA']);
+    await import('../preload/index');
+    const [, bridge] = electron.exposeInMainWorld.mock.lastCall!;
+    await expect(bridge.relaunchAsAdmin!()).resolves.toBeUndefined();
+    await expect(bridge.captureScreenQrImages!()).resolves.toEqual(['data:image/png;base64,AAAA']);
+    expect(electron.invoke.mock.calls).toEqual([[channel('relaunchAsAdmin')], [channel('captureScreenQrImages')]]);
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+  }
+});

@@ -2,8 +2,8 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { PrismBridge, TestBatchProgress, NodeTestResult } from '@prismflow/core';
 import { batchChannel, channel } from '../ipc';
 
-function invoke<K extends keyof PrismBridge>(method: K, ...args: unknown[]): ReturnType<PrismBridge[K]> {
-  return ipcRenderer.invoke(channel(method), ...args) as ReturnType<PrismBridge[K]>;
+function invoke<K extends keyof PrismBridge>(method: K, ...args: unknown[]): ReturnType<NonNullable<PrismBridge[K]>> {
+  return ipcRenderer.invoke(channel(method), ...args) as ReturnType<NonNullable<PrismBridge[K]>>;
 }
 
 function listen<T>(name: string, listener: (value: T) => void): () => void {
@@ -42,6 +42,10 @@ const bridge: PrismBridge = {
   cancelTests: () => invoke('cancelTests'),
   setSystemProxy: (...args) => invoke('setSystemProxy', ...args),
   checkAdminPrivileges: () => invoke('checkAdminPrivileges'),
+  ...(process.platform === 'win32' ? {
+    relaunchAsAdmin: () => invoke('relaunchAsAdmin'),
+    captureScreenQrImages: () => invoke('captureScreenQrImages'),
+  } : {}),
   downloadCore: (...args) => invoke('downloadCore', ...args),
   getCoreVersion: () => invoke('getCoreVersion'),
   getAppVersion: () => invoke('getAppVersion'),

@@ -1,5 +1,6 @@
 package org.prismflow.app
 
+import android.Manifest
 import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.ClipData
@@ -15,11 +16,14 @@ import android.os.SystemClock
 import androidx.activity.result.ActivityResult
 import androidx.core.content.ContextCompat
 import com.getcapacitor.JSObject
+import com.getcapacitor.PermissionState
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
+import com.getcapacitor.annotation.Permission
+import com.getcapacitor.annotation.PermissionCallback
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -44,13 +48,17 @@ import java.net.URI
 import java.net.URL
 import java.util.UUID
 
-@CapacitorPlugin(name = "ProxyBridge")
+@CapacitorPlugin(
+    name = "ProxyBridge",
+    permissions = [Permission(alias = "camera", strings = [Manifest.permission.CAMERA])],
+)
 class ProxyBridgePlugin : Plugin() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val lifecycle = Mutex()
     private val disk = Mutex()
     private var tests: Job? = null
     private var consentPending = false
+    private var qrScanPending = false
     private var receiving = false
     private val clash by lazy { ClashApi(context) }
     private val logs = object : BroadcastReceiver() {
@@ -166,6 +174,71 @@ class ProxyBridgePlugin : Plugin() {
     @PluginMethod fun checkAdminPrivileges(call: PluginCall) = call.resolve(JSObject().put("granted", false))
     @PluginMethod fun downloadCore(call: PluginCall) = call.reject("Android libbox is bundled with the APK")
 
+    @PluginMethod fun scanNativeQr(call: PluginCall) {
+        val mode = call.getString("mode") ?: "camera"
+        if (mode != "camera" && mode != "gallery") {
+            call.reject("Invalid QR scan mode")
+            return
+        }
+        activity.runOnUiThread {
+            if (qrScanPending || consentPending) {
+                call.reject("Another Android activity result is pending")
+                return@runOnUiThread
+            }
+            qrScanPending = true
+            if (mode == "camera" && getPermissionState("camera") != PermissionState.GRANTED) {
+                requestPermissionForAlias("camera", call, "cameraPermissionCallback")
+            } else {
+                launchQrScan(call, mode)
+            }
+        }
+    }
+
+    @PermissionCallback
+    private fun cameraPermissionCallback(call: PluginCall?) {
+        if (call != null && getPermissionState("camera") == PermissionState.GRANTED) {
+            launchQrScan(call, "camera")
+        } else {
+            qrScanPending = false
+            call?.reject("Camera permission denied")
+        }
+    }
+
+    private fun launchQrScan(call: PluginCall, mode: String) {
+        scope.launch {
+            try {
+                val language = call.getString("language") ?: resolveLanguage()
+                val intent = Intent(context, QrScanActivity::class.java)
+                    .putExtra(QrScanActivity.EXTRA_MODE, mode)
+                    .putExtra(QrScanActivity.EXTRA_LANGUAGE, language)
+                startActivityForResult(call, intent, "qrScanResult")
+            } catch (error: CancellationException) {
+                qrScanPending = false
+                call.reject("Operation cancelled")
+                throw error
+            } catch (_: Exception) {
+                qrScanPending = false
+                call.reject("Could not open the QR scanner")
+            }
+        }
+    }
+
+    private suspend fun resolveLanguage(): String = withContext(Dispatchers.IO) {
+        disk.withLock {
+            val state = runCatching { context.readJson("state.json") }.getOrNull()
+            state?.optJSONObject("settings")?.optString("language").orEmpty().ifBlank { "zh-CN" }
+        }
+    }
+
+    @ActivityCallback
+    private fun qrScanResult(call: PluginCall?, result: ActivityResult) {
+        qrScanPending = false
+        val text = if (result.resultCode == Activity.RESULT_OK) {
+            result.data?.getStringExtra(QrScanActivity.EXTRA_QR_RESULT)?.takeIf { it.isNotBlank() }
+        } else null
+        call?.resolve(JSObject().put("text", text ?: JSONObject.NULL))
+    }
+
     @PluginMethod fun startProxy(call: PluginCall) {
         activity.runOnUiThread {
             if (consentPending) {
@@ -174,6 +247,10 @@ class ProxyBridgePlugin : Plugin() {
             }
             val consent = VpnService.prepare(context)
             if (consent == null) start(call) else {
+                if (qrScanPending) {
+                    call.reject("A QR scan is pending")
+                    return@runOnUiThread
+                }
                 consentPending = true
                 startActivityForResult(call, consent, "vpnConsent")
             }
@@ -192,11 +269,21 @@ class ProxyBridgePlugin : Plugin() {
     private fun start(call: PluginCall) = run(call) {
         lifecycle.withLock {
             val config = checkNotNull(call.getString("configJson"))
-            val perApp = normalizePerApp(checkNotNull(call.getObject("settings")).getJSONObject("perAppProxy"))
-            val session = JSONObject().put("nodeId", checkNotNull(call.getString("nodeId")))
-                .put("configJson", config).put("perApp", perApp)
+            val settings = checkNotNull(call.getObject("settings"))
+            val perApp = normalizePerApp(settings.getJSONObject("perAppProxy"))
+            val nodeId = checkNotNull(call.getString("nodeId"))
             withContext(Dispatchers.IO) {
-                disk.withLock { context.writeJson(ProxyVpnService.SESSION, session) }
+                disk.withLock {
+                    val nodes = runCatching { context.readJson("state.json") }.getOrNull()?.optJSONArray("nodes")
+                    val nodeName = (0 until (nodes?.length() ?: 0)).asSequence()
+                        .mapNotNull { nodes?.optJSONObject(it) }
+                        .firstOrNull { it.optString("id") == nodeId }
+                        ?.optString("name").orEmpty().ifBlank { call.getString("nodeName").orEmpty() }
+                    val session = JSONObject().put("nodeId", nodeId).put("nodeName", nodeName)
+                        .put("language", settings.optString("language"))
+                        .put("configJson", config).put("perApp", perApp)
+                    context.writeJson(ProxyVpnService.SESSION, session)
+                }
             }
             sendCommand(ProxyVpnService.START)
             (activity as? MainActivity)?.requestNotifications()

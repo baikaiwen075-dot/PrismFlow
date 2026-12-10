@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react'
 import { Camera, ImageUp, Monitor, QrCode, Square } from 'lucide-react'
-import { captureAndDecodeScreenQr, decodeQrFromCanvas, decodeQrFromImageBlob } from '../qr/decoder'
+import { decodeQrFromCanvas, decodeQrFromImageBlob, type ScreenScanResult } from '../qr/decoder'
 import { usePrism } from '../usePrism'
 import { Button, Modal } from './ui'
 
@@ -8,10 +8,12 @@ export function QrScannerDialog({
   onDecoded,
   onClose,
   initialHint,
+  captureScreenQr,
 }: {
   onDecoded: (text: string) => boolean
   onClose: () => void
   initialHint?: string
+  captureScreenQr: () => Promise<ScreenScanResult>
 }) {
   const { platform, t } = usePrism()
   const isAndroid = platform === 'android'
@@ -109,7 +111,7 @@ export function QrScannerDialog({
     setIsError(false)
     setMessage(undefined)
     try {
-      const result = await captureAndDecodeScreenQr()
+      const result = await captureScreenQr()
       if (result.status === 'decoded') {
         handleDecodedText(result.data)
         return

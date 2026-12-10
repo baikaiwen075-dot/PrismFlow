@@ -88,13 +88,39 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
-      - run: gradle --no-daemon :app:assembleDebug
+      - name: Build Android APK
         working-directory: apps/android/android
-      - run: cp apps/android/android/app/build/outputs/apk/debug/app-debug.apk PrismFlow-android-debug.apk
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ -n ${ANDROID_KEYSTORE_BASE64//[[:space:]]/} &&
+                -n ${ANDROID_KEYSTORE_PASSWORD//[[:space:]]/} &&
+                -n ${ANDROID_KEY_ALIAS//[[:space:]]/} &&
+                -n ${ANDROID_KEY_PASSWORD//[[:space:]]/} ]]; then
+            umask 077
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/prismflow-release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
+            test -s "$ANDROID_KEYSTORE_PATH"
+            unset ANDROID_KEYSTORE_BASE64
+            gradle --no-daemon :app:assembleRelease
+            cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/PrismFlow-android.apk"
+          else
+            echo "::warning::ANDROID_KEYSTORE_* secrets not configured; building debug APK instead of permanently signed release APK."
+            gradle --no-daemon :app:assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/PrismFlow-android-debug.apk"
+          fi
+      - name: Remove Android signing keystore
+        if: always()
+        shell: bash
+        run: rm -f -- "$RUNNER_TEMP/prismflow-release.jks"
       - uses: actions/upload-artifact@v4
         with:
           name: android
-          path: PrismFlow-android-debug.apk
+          path: PrismFlow-android*.apk
           if-no-files-found: error
 
   publish-release:

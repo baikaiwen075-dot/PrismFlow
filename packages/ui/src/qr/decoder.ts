@@ -70,6 +70,16 @@ export function decodeQrFromCanvas(canvas: HTMLCanvasElement, tiled = true): Pro
   return bounded(8000, (signal) => decode(canvas, canvas.width, canvas.height, signal, tiled))
 }
 
+export function decodeQrFromDataUrl(dataUrl: string): Promise<string | null> {
+  if (!dataUrl.startsWith('data:image/png;base64,')) return Promise.resolve(null)
+  return bounded(8000, async (signal) => {
+    const img = new Image()
+    img.src = dataUrl
+    await img.decode()
+    return decode(img, img.naturalWidth, img.naturalHeight, signal)
+  })
+}
+
 function readImage(blob: Blob, signal: AbortSignal): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     signal.throwIfAborted()

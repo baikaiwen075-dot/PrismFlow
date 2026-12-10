@@ -1278,7 +1278,7 @@ textarea { resize: vertical; width: 100%; }
 
 .span-two { grid-column: 1 / -1; }
 .settings-save { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
-.settings-status { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 13px; }
+.settings-status { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 10px; font-size: 13px; }
 .settings-utilities { margin-top: 16px; }
 .settings-utilities .panel-heading, .settings-utilities .switch-label { margin-bottom: 12px; }
 .settings-note { margin: 8px 0; font-size: 12.5px; }
@@ -1451,6 +1451,10 @@ textarea { resize: vertical; width: 100%; }
 }
 
 .toast-error { color: var(--danger-text); }
+.toast-with-action { border-radius: 18px; }
+.toast > svg, .toast > .icon-button { flex: none; }
+.toast-content { overflow-wrap: anywhere; }
+.toast .toast-action { min-height: 32px; font-size: 12px; }
 
 @keyframes popIn {
   from { opacity: 0; transform: translateY(-4px) scale(0.96); }
@@ -1668,7 +1672,7 @@ textarea { resize: vertical; width: 100%; }
 
   .node-table tr {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.15fr);
+    grid-template-columns: 20px repeat(2, minmax(0, 1fr)) auto;
     border-radius: 16px;
     padding: 13px;
     gap: 10px 8px;
@@ -1680,8 +1684,9 @@ textarea { resize: vertical; width: 100%; }
   }
   .node-table td { padding: 0; border: 0; min-width: 0; }
   .node-table .checkbox-cell { grid-column: 1; grid-row: 1; align-self: center; width: 20px; }
-  .node-table .node-name { grid-column: 1 / 3; grid-row: 1; margin-left: 26px; min-width: 0; }
-  .node-table .node-protocol { grid-column: 3; grid-row: 1; justify-self: end; align-self: start; }
+  .node-table .node-name { grid-column: 2 / 4; grid-row: 1; min-width: 0; }
+  .node-table .node-protocol { grid-column: 4; grid-row: 1; justify-self: end; align-self: start; }
+  .node-table .node-metric { grid-column: span 2; }
   .node-metric::before { content: attr(data-label); display: block; font-size: 11px; color: var(--ink-muted); margin-bottom: 3px; }
   .node-row-actions {
     grid-column: 1 / -1;

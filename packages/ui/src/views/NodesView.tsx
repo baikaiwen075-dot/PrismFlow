@@ -4,9 +4,9 @@ import {
   ListFilter, Monitor, Pencil, Plus, QrCode, Search, Zap,
 } from 'lucide-react'
 import {
-  deduplicateNodes, filterNodes, isUdpOnlyProtocol, MANUAL_GROUP_ID, parseProxyUris, parseSubscriptionContent,
+  deduplicateNodes, filterNodes, MANUAL_GROUP_ID, parseProxyUris, parseSubscriptionContent,
   removeInvalidNodes, serializeProxyUri, sortNodes,
-  type NodeSortKey, type NodeTestKind, type NodeTestResult, type ProxyNode, type ProxyProtocol,
+  type NodeSortKey, type NodeTestResult, type ProxyNode, type ProxyProtocol,
   type SortDirection, type TestBatchProgress,
 } from '@prismflow/core'
 import { createDemoNodes } from '../bridge/mockBridge'
@@ -15,20 +15,20 @@ import { NodeEditor } from '../components/NodeEditor'
 import { QrScannerDialog } from '../components/QrScannerDialog'
 import { ShareDialog } from '../components/ShareDialog'
 import { Button, Confirm, Empty, Modal, PageTitle, Progress } from '../components/ui'
-import type { Message } from '../i18n'
 import { groupName, id, protocols, testedMetrics } from '../model'
-import { captureAndDecodeScreenQr, decodeQrFromImageBlob } from '../qr/decoder'
+import { captureAndDecodeScreenQr, decodeQrFromDataUrl, decodeQrFromImageBlob, type ScreenScanResult } from '../qr/decoder'
 import { usePrism } from '../usePrism'
 
-const sorts = ['name', 'protocol', 'tcping', 'realDelay', 'speed'] as const satisfies readonly NodeSortKey[]
+const sorts = ['name', 'protocol', 'realDelay', 'speed'] as const satisfies readonly NodeSortKey[]
 type Sort = (typeof sorts)[number]
-const testNames: Record<NodeTestKind, Message> = { tcping: 'tcping', realDelay: 'testDelay', speed: 'testSpeed' }
+const testNames = { realDelay: 'testDelay', speed: 'testSpeed' } as const
+type TestKind = keyof typeof testNames
 
 function Latency({ value }: { value?: number | null }) {
   const { t } = usePrism()
   if (value == null) return <span className="subtle" title={t('untested')}>—</span>
   if (value < 0) return <span className="pill metric neutral">{t('timeout')}</span>
-  return <span className={'pill metric ' + (value < 150 ? 'good' : value < 400 ? 'warning' : 'bad')}>{Math.round(value)} ms</span>
+  return <span className={'pill metric ' + (value < 1000 ? 'good' : 'warning')}>{Math.round(value)} ms</span>
 }
 
 function Speed({ value }: { value?: number | null }) {
@@ -55,7 +55,7 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
   const [paste, setPaste] = useState<string>()
   const [pasteError, setPasteError] = useState(false)
   const [confirm, setConfirm] = useState<{ action: () => Promise<unknown> }>()
-  const [progress, setProgress] = useState<TestBatchProgress>()
+  const [progress, setProgress] = useState<Omit<TestBatchProgress, 'kind'> & { kind: TestKind }>()
   const [stopping, setStopping] = useState(false)
   const [testing, setTesting] = useState(false)
 
@@ -65,6 +65,7 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
   const [qrBusy, setQrBusy] = useState(false)
   const qrMenuRef = useRef<HTMLDivElement>(null)
   const qrImageInputRef = useRef<HTMLInputElement>(null)
+  const hasNativeQr = Boolean(bridge.scanNativeQr)
 
   // Group Manager modal state (v2rayN Image 2)
   const [groupManagerOpen, setGroupManagerOpen] = useState(false)
@@ -89,12 +90,22 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
     return true
   }, [atomicGroup, commit, setNotice, state.groups])
 
+  const captureScreenQr = useCallback(async (): Promise<ScreenScanResult> => {
+    if (!bridge.captureScreenQrImages) return captureAndDecodeScreenQr()
+    const frames = await bridge.captureScreenQrImages()
+    for (const frame of frames) {
+      const data = await decodeQrFromDataUrl(frame).catch(() => null)
+      if (data) return { status: 'decoded', data }
+    }
+    return { status: 'not_found' }
+  }, [bridge])
+
   const scanScreenQr = useCallback(async () => {
     if (qrBusy) return
     setQrMenuOpen(false)
     setQrBusy(true)
     try {
-      const result = await captureAndDecodeScreenQr()
+      const result = await captureScreenQr()
       if (result.status === 'decoded') {
         if (!importText(result.data)) {
           setQrDialog({ hint: t('qrNoValidNodes') })
@@ -103,10 +114,29 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
       }
       if (result.status === 'cancelled') return
       setQrDialog({ hint: t(result.status === 'unsupported' ? 'qrScreenUnsupported' : 'qrNotFound') })
+    } catch {
+      setQrDialog({ hint: t('qrNotFound') })
     } finally {
       setQrBusy(false)
     }
-  }, [importText, qrBusy, t])
+  }, [captureScreenQr, importText, qrBusy, t])
+
+  async function openQrScanner() {
+    if (qrBusy) return
+    if (!bridge.scanNativeQr) {
+      setQrMenuOpen((open) => !open)
+      return
+    }
+    setQrBusy(true)
+    try {
+      const data = await bridge.scanNativeQr('camera')
+      if (data?.trim() && !importText(data)) setNotice({ key: 'qrNoValidNodes', error: true })
+    } catch {
+      setNotice({ key: 'qrCameraUnsupported', error: true })
+    } finally {
+      setQrBusy(false)
+    }
+  }
 
   async function scanImageFile(file?: File) {
     if (!file || qrBusy) return
@@ -177,7 +207,7 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
     else setPasteError(true)
   }
 
-  async function test(kind: NodeTestKind) {
+  async function test(kind: TestKind) {
     if (!targets.length || batch.current) return
     const operation = { cancelled: false }
     batch.current = operation
@@ -195,14 +225,14 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
     }
     const onProgress = (event: TestBatchProgress) => {
       if (batch.current !== operation || operation.cancelled) return
-      setProgress(event)
+      setProgress({ ...event, kind })
       if (event.result) apply([event.result])
     }
     try {
       const settings = state.settings
-      const result = await (kind === 'tcping'
-        ? bridge.testTcping(targets, settings.delayTestTimeoutMs, settings.delayTestConcurrency, onProgress)
-        : kind === 'realDelay' ? bridge.testRealDelay(targets, settings, onProgress) : bridge.testDownloadSpeed(targets, settings, onProgress))
+      const result = await (kind === 'realDelay'
+        ? bridge.testRealDelay(targets, settings, onProgress)
+        : bridge.testDownloadSpeed(targets, settings, onProgress))
       if (result.length) apply(result)
       if (!operation.cancelled) setProgress({ kind, completed: targets.length, total: targets.length })
       setNotice({ key: operation.cancelled ? 'cancelled' : 'complete' })
@@ -264,8 +294,9 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
   return <>
     <PageTitle title={t('nodes')}>
       <div className="qr-menu-wrap" ref={qrMenuRef}>
-        <Button disabled={qrBusy} aria-expanded={qrMenuOpen} aria-haspopup="menu" onClick={() => setQrMenuOpen((open) => !open)}>
-          <QrCode size={16} />{t('scanQr')}<ChevronDown size={14} />
+        <Button disabled={qrBusy} aria-expanded={hasNativeQr ? undefined : qrMenuOpen} aria-haspopup={hasNativeQr ? undefined : 'menu'}
+          onClick={() => void openQrScanner()}>
+          <QrCode size={16} />{t('scanQr')}{!hasNativeQr && <ChevronDown size={14} />}
         </Button>
         {qrMenuOpen && (
           <div className="qr-menu-popover" role="menu" aria-label={t('scanQr')}>
@@ -374,7 +405,7 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
             </label>
           </>}
           <span className="toolbar-divider" />
-          {(['tcping', 'realDelay', 'speed'] as const).map((kind) => (
+          {(['realDelay', 'speed'] as const).map((kind) => (
             <Button key={kind} disabled={testing || !targets.length} onClick={() => void test(kind)}>
               {kind === 'speed' ? <Zap size={14} /> : <Gauge size={14} />}
               {t(testNames[kind])}
@@ -407,7 +438,6 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
           </th>
           <th>{t('name')}</th>
           <th>{t('protocol')}</th>
-          <th>{t('tcping')}</th>
           <th>{t('realDelay')}</th>
           <th>{t('speed')}</th>
           <th>{t('actions')}</th>
@@ -427,11 +457,6 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
           </td>
           <td className="node-name"><strong>{node.name}</strong><small>{node.server}:{node.port}</small></td>
           <td className="node-protocol"><span className="protocol">{node.protocol}</span></td>
-          <td className="node-metric" data-label={t('tcping')}>
-            {isUdpOnlyProtocol(node.protocol) && node.metrics?.tcpingMs == null
-              ? <span className="pill metric neutral" title={t('udpTcpingHint')}>UDP</span>
-              : <Latency value={node.metrics?.tcpingMs} />}
-          </td>
           <td className="node-metric" data-label={t('realDelay')}><Latency value={node.metrics?.realDelayMs} /></td>
           <td className="node-metric" data-label={t('speed')}><Speed value={node.metrics?.speedMbps} /></td>
           <td className="node-row-actions"><div className="toolbar">
@@ -449,7 +474,7 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
 
     {editor && <NodeEditor node={editor.node} groupId={atomicGroup || undefined} onSave={saveNode} onClose={() => setEditor(undefined)} />}
     {groupManagerOpen && <GroupManagerDialog onClose={() => setGroupManagerOpen(false)} />}
-    {qrDialog && <QrScannerDialog initialHint={qrDialog.hint} onDecoded={importText} onClose={() => setQrDialog(null)} />}
+    {qrDialog && <QrScannerDialog initialHint={qrDialog.hint} captureScreenQr={captureScreenQr} onDecoded={importText} onClose={() => setQrDialog(null)} />}
 
     {actions && <Modal title={actions.name} onClose={() => setActions(undefined)}>
       <div className="action-list">

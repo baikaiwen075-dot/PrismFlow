@@ -44,7 +44,11 @@ function dnsServer(
   };
 }
 
-export function buildDnsConfig({ node, settings, schema }: SingBoxConfigOptions): Record<string, unknown> {
+export function buildDnsConfig(
+  { node, settings, schema }: SingBoxConfigOptions,
+  chinaDnsTags: string[],
+  aiDomains: string[],
+): Record<string, unknown> {
   const modern = schema === 'modern';
   const directMode = settings.routingMode === 'direct';
   const servers = [
@@ -59,6 +63,10 @@ export function buildDnsConfig({ node, settings, schema }: SingBoxConfigOptions)
     rules.push({ domain: [node.server], action: 'route', server: 'dns-direct' });
   }
   if (settings.bypassLan) rules.push({ ...LAN_DOMAINS, action: 'route', server: 'dns-local' });
+  if (chinaDnsTags.length) {
+    if (aiDomains.length) rules.push({ domain_suffix: aiDomains, action: 'route', server: 'dns-remote' });
+    rules.push({ rule_set: chinaDnsTags, action: 'route', server: 'dns-direct' });
+  }
   if (settings.fakeIpEnabled) {
     servers.push(modern
       ? { type: 'fakeip', tag: 'dns-fakeip', ...FAKE_IP_RANGES }
@@ -69,6 +77,8 @@ export function buildDnsConfig({ node, settings, schema }: SingBoxConfigOptions)
     servers,
     rules,
     final: directMode ? 'dns-direct' : 'dns-remote',
+    independent_cache: true,
+    strategy: 'prefer_ipv4',
     reverse_mapping: true,
     ...(!modern && settings.fakeIpEnabled ? { fakeip: { enabled: true, ...FAKE_IP_RANGES } } : {}),
   };

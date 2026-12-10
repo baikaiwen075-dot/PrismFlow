@@ -4,8 +4,11 @@ directories:
   output: release
 files:
   - dist/**
+  - '!dist/icons/**'
   - '!node_modules/**'
 extraResources:
+  - from: dist/icons
+    to: icons
   - from: ../../packages/ui/dist
     to: ui
     filter:

@@ -1,7 +1,15 @@
 <resources>
     <string name="app_name">PrismFlow</string>
     <string name="vpn_channel">VPN status</string>
-    <string name="vpn_connecting">Connecting VPN</string>
-    <string name="vpn_connected">VPN connected</string>
-    <string name="vpn_disconnect">Disconnect</string>
+    <string name="vpn_connecting">Connecting...</string>
+    <string name="vpn_connected">Connected</string>
+    <string name="vpn_stop">Stop</string>
+    <string name="vpn_restart">Restart</string>
+    <string name="qr_scan_title">Scan QR Code</string>
+    <string name="qr_not_found">No QR code found</string>
+    <string name="qr_back">Back</string>
+    <string name="qr_torch">Flashlight</string>
+    <string name="qr_gallery">Choose image</string>
+    <string name="qr_gallery_unavailable">Could not open the photo picker</string>
+    <string name="qr_camera_unavailable">Camera unavailable</string>
 </resources>

@@ -306,6 +306,9 @@ export interface PrismBridge {
   cancelTests(): Promise<void>;
   setSystemProxy(mode: SystemProxyMode, host: string, port: number, bypass?: string[]): Promise<void>;
   checkAdminPrivileges(): Promise<boolean>;
+  relaunchAsAdmin?(): Promise<void>;
+  captureScreenQrImages?(): Promise<string[]>;
+  scanNativeQr?(mode: 'camera' | 'gallery'): Promise<string | null>;
   downloadCore(version?: string): Promise<void>;
   getCoreVersion(): Promise<string | null>;
   getAppVersion(): Promise<string>;

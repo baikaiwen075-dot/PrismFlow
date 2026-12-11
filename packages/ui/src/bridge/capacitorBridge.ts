@@ -91,5 +91,12 @@ export function createCapacitorBridge(plugin: NativePlugin): PrismBridge {
     readClipboard: async () => (await invoke<{ text: string }>('readClipboard')).text,
     writeClipboard: (text) => invoke('writeClipboard', { text }),
     scanNativeQr: async (mode) => (await invoke<{ text: string | null }>('scanNativeQr', { mode })).text,
+    webdavTest: (config) => invoke('webdavTest', { config }),
+    webdavUpload: (config, payload) => invoke('webdavUpload', { config, payload }),
+    webdavDownload: (config) => invoke('webdavDownload', { config }),
+    saveBackupFile: (payload) => invoke('saveBackupFile', { payload }),
+    getRuleSetCacheInfo: () => invoke('getRuleSetCacheInfo'),
+    refreshRuleSetCache: () => invoke('refreshRuleSetCache'),
+    syncNativeTheme: (theme) => invoke('syncNativeTheme', { theme }),
   }
 }

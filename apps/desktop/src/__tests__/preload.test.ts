@@ -1,4 +1,4 @@
-import type { PrismBridge, TestBatchProgress } from '@prismflow/core';
+import type { PrismBridge, TestBatchProgress, WebDavSyncConfig } from '@prismflow/core';
 import { EventEmitter } from 'node:events';
 import { expect, it, vi } from 'vitest';
 import { batchChannel, channel } from '../ipc';
@@ -85,4 +85,34 @@ it('forwards Windows elevation and screen capture to the corresponding IPC chann
   } finally {
     Object.defineProperty(process, 'platform', platform);
   }
+});
+
+it('forwards WebDAV, rule-set cache and native theme methods', async () => {
+  const config: WebDavSyncConfig = {
+    enabled: true, endpoint: 'https://example.com/dav', username: 'test', password: 'fake',
+    remotePath: '/prismflow.json',
+  };
+  const payload = '{"test":true}';
+  const cache = { exists: true, sizeBytes: 50, updatedAt: 1 };
+  electron.invoke.mockReset().mockResolvedValue(undefined)
+    .mockResolvedValueOnce({ ok: true, status: 207 })
+    .mockResolvedValueOnce({ ok: true, syncedAt: 1 })
+    .mockResolvedValueOnce({ payload })
+    .mockResolvedValueOnce(cache);
+  await import('../preload/index');
+  const [, bridge] = electron.exposeInMainWorld.mock.lastCall!;
+  await expect(bridge.webdavTest!(config)).resolves.toEqual({ ok: true, status: 207 });
+  await expect(bridge.webdavUpload!(config, payload)).resolves.toEqual({ ok: true, syncedAt: 1 });
+  await expect(bridge.webdavDownload!(config)).resolves.toEqual({ payload });
+  await expect(bridge.getRuleSetCacheInfo!()).resolves.toEqual(cache);
+  await bridge.refreshRuleSetCache!();
+  await bridge.syncNativeTheme!('dark');
+  expect(electron.invoke.mock.calls).toEqual([
+    [channel('webdavTest'), config],
+    [channel('webdavUpload'), config, payload],
+    [channel('webdavDownload'), config],
+    [channel('getRuleSetCacheInfo')],
+    [channel('refreshRuleSetCache')],
+    [channel('syncNativeTheme'), 'dark'],
+  ]);
 });

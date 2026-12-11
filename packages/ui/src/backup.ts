@@ -1,4 +1,4 @@
-import { createDefaultSettings, createInitialState, isValidGithubRepo, isValidHttpsUrl, MANUAL_GROUP_ID, normalizePersistedState, type AppSettings, type PersistedState, type ProxyNode,
+import { createDefaultSettings, createInitialState, isScenario, isValidGithubRepo, isValidHttpsUrl, MANUAL_GROUP_ID, normalizePersistedState, type AppSettings, type PersistedState, type ProxyNode,
   type RoutingRule, type SubscriptionGroup } from '@prismflow/core'
 import { matchTypes, protocols, routingModes, ruleActions, validHttpUrl, validateNode, validRuleValues } from './model'
 
@@ -17,6 +17,23 @@ const flag = (value: unknown): value is boolean => typeof value === 'boolean'
 const list = (value: unknown): value is string[] => Array.isArray(value) && value.every(text)
 const oneOf = (value: unknown, options: readonly string[]) => text(value) && options.includes(value)
 const optional = (value: unknown, predicate: (value: unknown) => boolean) => value === undefined || predicate(value)
+
+export function validProbeUrl(value: string) {
+  const authority = /^https?:\/\/([^/?#\\]+)/i.exec(value)?.[1]
+  if (!authority || authority.includes('@') || /[\\\u0000-\u001f\u007f]/.test(value)) return false
+  try {
+    const url = new URL(value)
+    return !url.username && !url.password
+  } catch { return false }
+}
+
+export function validWebDavPath(path: string) {
+  try {
+    const segments = path.split(/[\/\\]+/).filter(Boolean).map(decodeURIComponent)
+    return segments.some((part) => part !== '.') && segments.every((part) =>
+      part !== '..' && !/[\/\\\u0000-\u001f\u007f]/.test(part))
+  } catch { return false }
+}
 
 export const validMirrorPrefix = (value: string | undefined) =>
   value === undefined || value === '' || (isValidHttpsUrl(value) && !value.includes('#'))
@@ -47,14 +64,25 @@ function readSettings(input: unknown): AppSettings {
   const app = record(values.perAppProxy)
   assert(oneOf(app.mode, ['all', 'include', 'exclude']) && list(app.packages))
   const webdav = record(values.webdavSync)
-  assert(flag(webdav.enabled) && text(webdav.endpoint) && text(webdav.username) && text(webdav.remotePath))
+  const { enabled, endpoint = '', username = '', remotePath } = webdav
+  const validTimestamp = (value: unknown) => numeric(value) && value >= 0 && value <= 8.64e15
+  assert(flag(enabled) && text(endpoint) && text(username) && text(remotePath))
+  const backupPath = remotePath.trim() || defaults.webdavSync.remotePath
+  assert((endpoint === '' || validProbeUrl(endpoint)) && !username.includes(':') && validWebDavPath(backupPath)
+    && optional(webdav.password, text) && (webdav.lastSyncedAt === null || optional(webdav.lastSyncedAt, validTimestamp)))
+  const probeUrls = (value: unknown) => list(value) && value.every(validProbeUrl)
   assert(oneOf(values.routingMode, routingModes) && oneOf(values.theme, ['dark', 'light', 'system'])
     && oneOf(values.language, ['zh-CN', 'en-US']) && oneOf(values.systemProxyMode, ['clear', 'set', 'keep'])
+    && oneOf(values.ruleSetSource, ['sagernet', 'metacubex', 'jsdelivr'])
+    && oneOf(values.ruleSetUpdateInterval, ['1d', '3d', '7d'])
+    && optional(data.customDelayTestUrls, probeUrls) && optional(data.customSpeedTestUrls, probeUrls)
     && oneOf(values.tunStack, ['system', 'mixed', 'gvisor']) && optional(data.chinaRuleSetUrls, list) && optional(data.adRuleSetUrls, list)
     && optional(data.updateRepo, text) && optional(data.ruleSetMirrorPrefix, text) && optional(data.ruleSetUrlTestInterval, text))
   const result = { ...values, perAppProxy: { mode: app.mode, packages: app.packages },
-    webdavSync: { enabled: webdav.enabled, endpoint: webdav.endpoint, username: webdav.username, remotePath: webdav.remotePath },
+    webdavSync: { enabled, endpoint, username, remotePath: backupPath,
+      password: webdav.password, lastSyncedAt: webdav.lastSyncedAt },
     chinaRuleSetUrls: data.chinaRuleSetUrls, adRuleSetUrls: data.adRuleSetUrls,
+    customDelayTestUrls: data.customDelayTestUrls, customSpeedTestUrls: data.customSpeedTestUrls,
     updateRepo: data.updateRepo, ruleSetMirrorPrefix: data.ruleSetMirrorPrefix } as AppSettings
   assert(validSettings(result))
   return result
@@ -140,21 +168,20 @@ export function parseBackup(json: string): PersistedState {
   const nodeIds = new Set(nodes.map(({ id }) => id))
   assert(groupIds.size === groups.length && nodeIds.size === nodes.length && new Set(rules.map(({ id }) => id)).size === rules.length
     && nodes.every(({ groupId }) => groupIds.has(groupId)))
-  assert(data.scenarios === undefined || Array.isArray(data.scenarios))
+  assert(data.scenarios === undefined || (Array.isArray(data.scenarios) && data.scenarios.every(isScenario)))
   const state = normalizePersistedState({ nodes, groups, rules, settings: readSettings(data.settings), scenarios: data.scenarios,
     activeNodeId: text(data.activeNodeId) && nodeIds.has(data.activeNodeId) ? data.activeNodeId : null })
   if (Array.isArray(data.scenarios)) {
     const scenarios = state.scenarios ?? []
-    assert(scenarios.length === data.scenarios.length && new Set(scenarios.map(({ id }) => id)).size === scenarios.length
+    assert(new Set(scenarios.map(({ id }) => id)).size === scenarios.length
       && scenarios.every(({ ruleSetUrls }) => ruleSetUrls.every(isValidHttpsUrl)))
   }
   return state
 }
 
 export function exportBackup(state: PersistedState, sanitized: boolean) {
-  const { enabled, endpoint, username, remotePath } = state.settings.webdavSync
-  const settings = { ...state.settings, webdavSync: { enabled, endpoint, username, remotePath } }
-  if (!sanitized) return { ...state, settings }
+  if (!sanitized) return state
+  const { settings } = state
 
   const clean = createInitialState()
   clean.settings = {
@@ -162,9 +189,45 @@ export function exportBackup(state: PersistedState, sanitized: boolean) {
     theme: settings.theme, language: settings.language,
     mixedPort: settings.mixedPort, clashApiPort: settings.clashApiPort, allowLan: settings.allowLan,
     routingMode: settings.routingMode, bypassLan: settings.bypassLan, bypassChina: settings.bypassChina, blockAds: settings.blockAds,
+    blockWebRtcStun: settings.blockWebRtcStun, ruleSetSource: settings.ruleSetSource, ruleSetUpdateInterval: settings.ruleSetUpdateInterval,
     tunEnabled: settings.tunEnabled, tunStack: settings.tunStack, tunMtu: settings.tunMtu, systemProxyMode: settings.systemProxyMode,
     delayTestTimeoutMs: settings.delayTestTimeoutMs, delayTestConcurrency: settings.delayTestConcurrency,
     speedTestTimeoutMs: settings.speedTestTimeoutMs, speedTestConcurrency: settings.speedTestConcurrency,
   }
-  return clean
+  const { enabled, remotePath } = clean.settings.webdavSync
+  return { ...clean, settings: { ...clean.settings, webdavSync: { enabled, remotePath } } }
+}
+
+function uniqueIds<T extends { id: string }>(entries: T[]): T[] {
+  const seen = new Set<string>()
+  return entries.filter(({ id }) => {
+    if (seen.has(id)) return false
+    seen.add(id)
+    return true
+  })
+}
+
+export function repairState(state: PersistedState): PersistedState {
+  const normalized = normalizePersistedState({
+    ...state, nodes: uniqueIds(state.nodes), groups: uniqueIds(state.groups), rules: uniqueIds(state.rules),
+    scenarios: state.scenarios && uniqueIds(state.scenarios),
+  })
+  const nodeIds = new Set(normalized.nodes.map(({ id }) => id))
+  const groupIds = new Set(normalized.groups.map(({ id }) => id))
+  return {
+    ...normalized,
+    activeNodeId: normalized.activeNodeId && nodeIds.has(normalized.activeNodeId) ? normalized.activeNodeId : null,
+    rules: normalized.rules.map((rule) => ({
+      ...rule,
+      targetNodeId: rule.targetNodeId && nodeIds.has(rule.targetNodeId) ? rule.targetNodeId : undefined,
+      targetGroupId: rule.targetGroupId && groupIds.has(rule.targetGroupId) ? rule.targetGroupId : undefined,
+    })),
+    scenarios: normalized.scenarios?.map((scenario) => {
+      const { target } = scenario
+      if ((target.type === 'node' && !nodeIds.has(target.nodeId)) || (target.type === 'group' && !groupIds.has(target.groupId))) {
+        return { ...scenario, target: { type: 'proxy' } }
+      }
+      return scenario
+    }),
+  }
 }

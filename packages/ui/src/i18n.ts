@@ -1,4 +1,9 @@
+import { ruleSetMessages } from './ruleSetMessages'
+import { settingsMessages } from './settingsMessages'
+
 const messages = {
+  ...ruleSetMessages,
+  ...settingsMessages,
   dashboard: ['概览', 'Overview'], nodes: ['节点', 'Nodes'], subscriptions: ['订阅', 'Subscriptions'],
   rules: ['分流规则', 'Routing rules'], monitor: ['连接与日志', 'Connections & logs'], settings: ['设置', 'Settings'],
   navRules: ['规则', 'Rules'], navMonitor: ['监控', 'Monitor'], navSubscriptions: ['订阅', 'Subs'],

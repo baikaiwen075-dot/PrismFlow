@@ -53,7 +53,10 @@ function multiNodeOptions(): SingBoxConfigOptions {
       ...preset, enabled: true,
       target: { type: 'node', nodeId: preset.presetKey === 'youtube' ? media.id : secondary.id },
     }));
-  return configOptions({ bypassChina: true, blockAds: true }, {
+  return configOptions({
+    blockWebRtcStun: true, bypassLan: true, bypassChina: true, blockAds: true,
+    ruleSetSource: 'metacubex', ruleSetUpdateInterval: '3d',
+  }, {
     schema: 'modern', platform: 'windows', nodes: [proxy, secondary, media], scenarios,
   });
 }
@@ -62,6 +65,9 @@ describe('split DNS', () => {
   it('routes the China geosite to direct DNS after AI domains and keeps the remote DoH default', () => {
     const options = multiNodeOptions();
     const config = buildSingBoxConfig(options);
+    const route = config.route as { rule_set: Array<{ tag: string; url: string }> };
+    const geosite = route.rule_set.find(({ url }) => url.endsWith('/geo/geosite/cn.srs'))!;
+    const geoip = route.rule_set.find(({ url }) => url.endsWith('/geo/geoip/cn.srs'))!;
     expect(config.dns).toMatchObject({
       independent_cache: true,
       strategy: 'prefer_ipv4',
@@ -75,12 +81,12 @@ describe('split DNS', () => {
           domain_suffix: options.scenarios!.find(({ presetKey }) => presetKey === 'ai')!.extraDomainSuffixes,
           action: 'route', server: 'dns-remote',
         },
-        { rule_set: ['china-geosite'], action: 'route', server: 'dns-direct' },
+        { rule_set: [geosite.tag], action: 'route', server: 'dns-direct' },
       ],
     });
-    expect(config.route).toHaveProperty('rule_set', expect.arrayContaining([
-      expect.objectContaining({ tag: 'china-geosite', url: expect.stringMatching(/\/geosite-cn\.srs$/) }),
-      expect.objectContaining({ url: expect.stringMatching(/\/geoip-cn\.srs$/) }),
+    expect(config.route).toHaveProperty('rules', expect.arrayContaining([
+      { rule_set: [geosite.tag], action: 'route', outbound: 'direct' },
+      { rule_set: [geoip.tag], action: 'route', outbound: 'direct' },
     ]));
     expect(config.outbounds).toHaveLength(4);
   });
@@ -88,11 +94,18 @@ describe('split DNS', () => {
   it('uses the registered tag after mirroring and leaves GeoIP in traffic routing', () => {
     const config = buildSingBoxConfig(configOptions({
       bypassChina: true, fakeIpEnabled: true, bypassLan: false,
-      chinaRuleSetUrls: ['https://example.com/geosite-cn.srs', 'https://example.com/geoip-cn.srs'],
+      chinaRuleSetUrls: ['https://example.com/geoip-cn.srs', 'https://example.com/geosite-cn.srs'],
       ruleSetMirrorPrefix: 'https://example.net/mirror/',
     }, { schema: 'modern' }));
     const { rule_set: [{ tag: geosite }, { tag: geoip }] } = config.route as { rule_set: { tag: string }[] };
-    expect(config.route).toHaveProperty('rules.1.rule_set', [geosite, geoip]);
+    expect(config.route).toHaveProperty('rules', [
+      { action: 'sniff' },
+      { port: 53, action: 'hijack-dns' },
+      { protocol: 'stun', action: 'reject' },
+      { network: 'udp', port: [3478, 5349, 19302], action: 'reject' },
+      { rule_set: [geosite], action: 'route', outbound: 'direct' },
+      { rule_set: [geoip], action: 'route', outbound: 'direct' },
+    ]);
     expect(config.dns).toHaveProperty('rules', [
       { rule_set: [geosite], action: 'route', server: 'dns-direct' },
       { query_type: ['A', 'AAAA'], action: 'route', server: 'dns-fakeip' },
@@ -100,13 +113,34 @@ describe('split DNS', () => {
   });
 });
 
-const singBox = process.env.APPDATA && ['PrismFlow', 'PrismProxy']
-  .map((app) => join(process.env.APPDATA!, app, 'bin', 'sing-box.exe'))
-  .find((executable) => existsSync(executable) && /^sing-box version 1\.14\.8\r?$/m.test(
-    spawnSync(executable, ['version'], { encoding: 'utf8', windowsHide: true, timeout: 5000 }).stdout ?? '',
-  ));
+describe('remote rule-set sources', () => {
+  it.each([
+    ['sagernet', undefined, 'https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs',
+      'https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs'],
+    ['metacubex', '3d', 'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs',
+      'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs'],
+    ['jsdelivr', '7d', 'https://cdn.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs',
+      'https://cdn.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs'],
+  ] as const)('uses %s before applying a mirror and sets the interval for every remote rule-set', (source, interval, geosite, geoip) => {
+    const mirror = 'https://example.net/mirror/';
+    const custom = 'https://example.com/custom-ads.srs';
+    const config = buildSingBoxConfig(configOptions({
+      bypassChina: true, blockAds: true, adRuleSetUrls: [custom], ruleSetMirrorPrefix: mirror,
+      ruleSetSource: source, ruleSetUpdateInterval: interval,
+    }));
+    const { rule_set: ruleSets } = config.route as { rule_set: Array<{ url: string; update_interval: string }> };
+    expect(ruleSets.map(({ url, update_interval }) => [url, update_interval])).toEqual(
+      [custom, geosite, geoip].map((url) => [mirror + url, interval ?? '1d']),
+    );
+  });
+});
 
-it.skipIf(!singBox)('validates the compiled multi-node config with real sing-box 1.14.8 check -c', () => {
+const singBox = process.env.APPDATA && join(process.env.APPDATA, 'PrismFlow', 'bin', 'sing-box.exe');
+const hasSingBox1148 = singBox && existsSync(singBox) && /^sing-box version 1\.14\.8\r?$/m.test(
+  spawnSync(singBox, ['version'], { encoding: 'utf8', windowsHide: true, timeout: 5000 }).stdout ?? '',
+);
+
+it.skipIf(!hasSingBox1148)('validates the compiled multi-node config with real sing-box 1.14.8 check -c', () => {
   const directory = mkdtempSync(join(tmpdir(), 'prismflow-config-check-'));
   try {
     const configPath = join(directory, 'config.json');
@@ -262,7 +296,12 @@ describe('buildSingBoxConfig', () => {
       route: {
         final: 'proxy',
         rules: [
+          { action: 'sniff' },
           { action: 'route', port: 53, outbound: 'dns-out' },
+          { protocol: 'stun', action: 'route', outbound: 'block' },
+          { network: 'udp', port: [3478, 5349, 19302], action: 'route', outbound: 'block' },
+          { domain: ['localhost'], domain_suffix: ['.localhost', '.local', '.lan', '.home.arpa'],
+            action: 'route', outbound: 'direct' },
           { action: 'route', ip_is_private: true, outbound: 'direct' },
         ],
       },
@@ -296,7 +335,10 @@ describe('buildSingBoxConfig', () => {
     expect(compiled).toEqual({
       final: 'proxy',
       rules: [
+        { action: 'sniff' },
         { port: 53, action: 'route', outbound: 'dns-out' },
+        { protocol: 'stun', action: 'route', outbound: 'block' },
+        { network: 'udp', port: [3478, 5349, 19302], action: 'route', outbound: 'block' },
         { domain_suffix: ['.example.net'], action: 'route', outbound: 'proxy' },
         { domain_keyword: ['track'], action: 'route', outbound: 'block' },
         { port: [443], port_range: ['8000:8002'], action: 'route', outbound: 'direct' },
@@ -322,9 +364,23 @@ describe('buildSingBoxConfig', () => {
     const config = buildSingBoxConfig(configOptions({
       routingMode, bypassLan: false, bypassChina: true, blockAds: true,
     }, { rules: [rule('test')] }));
-    expect(config.route).toEqual({ final: outbound, rules: [{ port: 53, action: 'route', outbound: 'dns-out' }] });
+    expect(config.route).toEqual({ final: outbound, rules: [
+      { action: 'sniff' },
+      { port: 53, action: 'route', outbound: 'dns-out' },
+      ...(routingMode === 'global' ? [
+        { protocol: 'stun', action: 'route', outbound: 'block' },
+        { network: 'udp', port: [3478, 5349, 19302], action: 'route', outbound: 'block' },
+      ] : []),
+    ] });
     expect(config.dns).toHaveProperty('final', dns);
     expect(config.experimental).toHaveProperty('clash_api.default_mode', mode);
+  });
+
+  it.each(['rule', 'global'] as const)('honors the STUN opt-out in %s mode', (routingMode) => {
+    const config = buildSingBoxConfig(configOptions({ routingMode, blockWebRtcStun: false, bypassLan: false }, {
+      schema: 'modern',
+    }));
+    expect(config.route).toHaveProperty('rules', [{ action: 'sniff' }, { port: 53, action: 'hijack-dns' }]);
   });
 
   it('enables TUN, LAN binding and fake IP with an independent Clash API binding', () => {
@@ -339,7 +395,7 @@ describe('buildSingBoxConfig', () => {
       },
     ]);
     expect(config.route).toHaveProperty('auto_detect_interface', true);
-    expect(config.route).toHaveProperty('rules.0', { inbound: 'tun-in', action: 'sniff' });
+    expect(config.route).toHaveProperty('rules.0', { action: 'sniff' });
     expect(config.route).toHaveProperty('rules.1', { protocol: 'dns', action: 'route', outbound: 'dns-out' });
     expect(config.experimental).toHaveProperty('clash_api.external_controller', '127.0.0.1:19090');
     expect(config.dns).toHaveProperty('fakeip.enabled', true);
@@ -355,7 +411,7 @@ describe('buildSingBoxConfig', () => {
     }));
     expect(config.inbounds).toHaveProperty('1.exclude_package', ['net.example.app']);
     expect(config.route).not.toHaveProperty('auto_detect_interface');
-    expect(config.route).toHaveProperty('rules.3', {
+    expect(config.route).toHaveProperty('rules.5', {
       package_name: ['net.example.app'], action: 'route', outbound: 'direct',
     });
   });
@@ -386,10 +442,15 @@ describe('buildSingBoxConfig', () => {
         ],
       },
       route: {
-        final: 'proxy', default_domain_resolver: 'dns-direct',
+        final: 'proxy', default_domain_resolver: { server: 'dns-direct', strategy: 'prefer_ipv4' },
         rules: [
+          { action: 'sniff' },
           { port: 53, action: 'hijack-dns' },
+          { protocol: 'stun', action: 'reject' },
+          { network: 'udp', port: [3478, 5349, 19302], action: 'reject' },
           { domain: ['blocked.example'], action: 'reject' },
+          { domain: ['localhost'], domain_suffix: ['.localhost', '.local', '.lan', '.home.arpa'],
+            action: 'route', outbound: 'direct' },
           { ip_is_private: true, action: 'route', outbound: 'direct' },
         ],
       },
@@ -428,7 +489,7 @@ describe('scenario routing', () => {
     expect(config.experimental).toHaveProperty('cache_file', { enabled: true });
   });
 
-  it('preserves saved scenarios while providing expanded AI, Google and developer defaults', () => {
+  it('provides expanded AI, Google and developer defaults', () => {
     const defaults = createDefaultScenarioRules();
     const ai = defaults.find(({ presetKey }) => presetKey === 'ai')!;
     expect(ai.extraDomainSuffixes).toEqual(expect.arrayContaining([
@@ -447,8 +508,47 @@ describe('scenario routing', () => {
       'npmjs.org', 'npmjs.com', 'registry.npmjs.org', 'pypi.org', 'files.pythonhosted.org',
       'docker.io', 'docker.com', 'ghcr.io', 'gcr.io', 'crates.io',
     ]);
-    const saved = [{ ...ai, enabled: true, extraDomainSuffixes: ['custom.example'] }, scenario('custom')];
-    expect(normalizePersistedState({ ...createInitialState(), scenarios: saved }).scenarios).toEqual(saved);
+  });
+
+  it('merges v0.1.3 presets into v0.1.1 state while keeping user edits', () => {
+    const [ai, youtube, streaming, github, telegram] = createDefaultScenarioRules();
+    const savedAi = scenario('saved-ai', {
+      presetKey: 'ai', name: 'My AI route', description: 'Personal configuration', priority: 42,
+      target: { type: 'node', nodeId: 'saved-node' },
+      ruleSetUrls: [
+        'https://example.net/mirror/https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-openai.srs',
+        'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/anthropic.srs',
+        'https://example.net/personal.srs',
+      ],
+      extraDomainSuffixes: ['openai.com', 'custom.example'],
+    });
+    const savedGitHub = scenario('saved-dev', {
+      presetKey: 'github', enabled: false, name: 'Developer tools', priority: 3,
+      target: { type: 'group', groupId: 'custom', strategy: 'first' },
+      ruleSetUrls: ['https://cdn.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-github.srs'],
+      extraDomainSuffixes: ['dev.example'],
+    });
+    const custom = scenario('google');
+    const saved = { ...createInitialState(), scenarios: [savedAi, youtube, streaming, savedGitHub, telegram, custom] };
+    const migrated = normalizePersistedState(saved);
+    expect(migrated.scenarios).toEqual([
+      {
+        ...savedAi, ruleSetUrls: [...savedAi.ruleSetUrls, ai.ruleSetUrls[2]],
+        extraDomainSuffixes: ['openai.com', 'custom.example', ...ai.extraDomainSuffixes!.slice(1)],
+      },
+      youtube,
+      streaming,
+      { ...savedGitHub, extraDomainSuffixes: ['dev.example', ...github.extraDomainSuffixes!] },
+      telegram,
+      custom,
+      expect.objectContaining({
+        id: 'google-2', presetKey: 'google', enabled: false, priority: 43, target: { type: 'proxy' },
+      }),
+    ]);
+    expect(normalizePersistedState(migrated)).toEqual(migrated);
+    expect(savedAi.ruleSetUrls).toHaveLength(3);
+    expect(savedGitHub.extraDomainSuffixes).toEqual(['dev.example']);
+    expect(normalizePersistedState({ ...saved, scenarios: [] }).scenarios).toEqual(createDefaultScenarioRules());
   });
 
   it('reuses the main outbound and WireGuard endpoint across targets and shares one urltest group', () => {
@@ -478,12 +578,16 @@ describe('scenario routing', () => {
     ]);
     expect(config.endpoints).toMatchObject([{ type: 'wireguard', tag: 'node-1' }]);
     expect(config.route).toHaveProperty('rules', [
+      { action: 'sniff' },
       { port: 53, action: 'hijack-dns' },
+      { protocol: 'stun', action: 'reject' },
+      { network: 'udp', port: [3478, 5349, 19302], action: 'reject' },
       { domain: ['main.example'], action: 'route', outbound: 'proxy' },
       { domain: ['wg-rule.example'], action: 'route', outbound: 'node-1' },
       { domain: ['group-rule.example'], action: 'route', outbound: 'group-manual' },
-      { ip_is_private: true, domain: ['localhost'], domain_suffix: ['.localhost', '.local', '.lan', '.home.arpa'],
+      { domain: ['localhost'], domain_suffix: ['.localhost', '.local', '.lan', '.home.arpa'],
         action: 'route', outbound: 'direct' },
+      { ip_is_private: true, action: 'route', outbound: 'direct' },
       ...[
         ['fastest', 'group-manual'], ['also-fastest', 'group-manual'], ['wg', 'node-1'],
         ['first', 'node-1'], ['single', 'node-4'],
@@ -511,7 +615,10 @@ describe('scenario routing', () => {
     }));
     expect(config.outbounds).toMatchObject([{ tag: 'proxy' }, { tag: 'direct' }, { tag: 'node-3' }]);
     expect(config.route).toHaveProperty('rules', [
+      { action: 'sniff' },
       { port: 53, action: 'hijack-dns' },
+      { protocol: 'stun', action: 'reject' },
+      { network: 'udp', port: [3478, 5349, 19302], action: 'reject' },
       { domain: ['missing.example'], action: 'route', outbound: 'node-3' },
       { domain: ['bad-node.example'], action: 'route', outbound: 'proxy' },
       { domain: ['ignore-target.example'], action: 'route', outbound: 'direct' },
@@ -531,7 +638,9 @@ describe('scenario routing', () => {
     }));
     expect(config.outbounds).toMatchObject([{ tag: 'proxy' }, { tag: 'direct' }, { tag: 'node-2' }]);
     expect(config.endpoints).toBeUndefined();
-    expect(config.route).toHaveProperty('rules.2.outbound', 'node-2');
+    expect(config.route).toHaveProperty('rules', expect.arrayContaining([
+      { domain_suffix: ['first.example'], action: 'route', outbound: 'node-2' },
+    ]));
   });
 
   it('generates distinct safe tags for group IDs that sanitize identically and defaults the interval', () => {
@@ -561,7 +670,9 @@ describe('scenario routing', () => {
     }));
     expect(config.outbounds).toMatchObject([{ tag: 'proxy' }, { tag: 'direct' }]);
     expect(config.endpoints).toBeUndefined();
-    expect(config.route).toHaveProperty('rules.2.outbound', 'proxy');
+    expect(config.route).toHaveProperty('rules', expect.arrayContaining([
+      { domain_suffix: ['fallback.example'], action: 'route', outbound: 'proxy' },
+    ]));
   });
 
   it('deduplicates HTTPS .srs files across ordered presets and emits domain rules with OR semantics', () => {
@@ -591,12 +702,15 @@ describe('scenario routing', () => {
       tag, url: mirror + url, type: 'remote', format: 'binary', download_detour: 'proxy', update_interval: '1d',
     })));
     expect(route.rules).toEqual([
-      { inbound: 'tun-in', action: 'sniff' },
+      { action: 'sniff' },
       { protocol: 'dns', action: 'hijack-dns' },
       { port: 53, action: 'hijack-dns' },
+      { protocol: 'stun', action: 'reject' },
+      { network: 'udp', port: [3478, 5349, 19302], action: 'reject' },
       { domain: ['custom.example'], action: 'route', outbound: 'direct' },
-      { ip_is_private: true, domain: ['localhost'], domain_suffix: ['.localhost', '.local', '.lan', '.home.arpa'],
+      { domain: ['localhost'], domain_suffix: ['.localhost', '.local', '.lan', '.home.arpa'],
         action: 'route', outbound: 'direct' },
+      { ip_is_private: true, action: 'route', outbound: 'direct' },
       { rule_set: [sharedTag], action: 'reject' },
       { rule_set: [sharedTag], action: 'route', outbound: 'node-1' },
       { domain_suffix: ['early.example'], action: 'route', outbound: 'node-1' },

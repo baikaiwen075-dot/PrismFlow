@@ -1,4 +1,4 @@
-import type { UpdateCheckResult } from '../types.js';
+import type { AppSettings, UpdateCheckResult } from '../types.js';
 
 const versionPattern = /^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const numeric = /^[0-9]+$/;
@@ -59,6 +59,21 @@ export function isValidHttpsUrl(url: unknown): url is string {
   } catch {
     return false;
   }
+}
+
+export function geoRuleSetKey(pathname: string): string | undefined {
+  const match = /(?:\/(geosite|geoip)-|\/geo\/(geosite|geoip)\/)([^/]+)\.srs$/i.exec(pathname);
+  return match ? `${match[1] ?? match[2]}-${match[3]}`.toLowerCase() : undefined;
+}
+
+export function resolveRuleSetSourceUrl(url: string, source: AppSettings['ruleSetSource']): string {
+  if (source !== 'metacubex' && source !== 'jsdelivr') return url;
+  const match = /^https:\/\/raw\.githubusercontent\.com\/SagerNet\/sing-(geosite|geoip)\/rule-set\/\1-([^/?#]+)\.srs(\?[^#]*)?$/.exec(url);
+  if (!match) return url;
+  const [, kind, category, query = ''] = match;
+  return source === 'metacubex'
+    ? `https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/${kind}/${category}.srs${query}`
+    : `https://cdn.jsdelivr.net/gh/SagerNet/sing-${kind}@rule-set/${kind}-${category}.srs${query}`;
 }
 
 export function applyRuleSetMirror(url: string, mirrorPrefix?: string): string {

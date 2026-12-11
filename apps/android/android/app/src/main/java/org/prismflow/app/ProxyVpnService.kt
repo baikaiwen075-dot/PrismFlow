@@ -47,38 +47,52 @@ internal fun JSONArray.strings(): List<String> = (0 until length()).map(::getStr
 
 class ProxyVpnService : VpnService() {
     private val worker = Executors.newSingleThreadExecutor()
+    private val notifications by lazy { checkNotNull(getSystemService(NotificationManager::class.java)) }
     private var core: Closeable? = null
     private var tunnel: ParcelFileDescriptor? = null
     private var perApp = JSONObject()
 
     override fun onCreate() {
         super.onCreate()
-        getSystemService(NotificationManager::class.java).createNotificationChannel(
+        notifications.createNotificationChannel(
             NotificationChannel(CHANNEL, getString(R.string.vpn_channel), NotificationManager.IMPORTANCE_LOW))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == REFRESH_NOTIFICATION) {
+            worker.execute {
+                if (core != null) {
+                    runCatching { refreshNotification() }
+                } else {
+                    stopSelf(startId)
+                }
+            }
+            return START_NOT_STICKY
+        }
         val request = intent?.getStringExtra("request").orEmpty()
         val starting = intent?.action == START || intent?.action == RESTART
-        if (starting) startForeground(NOTIFICATION, notification(false))
+        val clearRuleSetCache = intent?.action == RESTART && intent.getBooleanExtra(CLEAR_RULE_SET_CACHE, false)
+        if (starting && !clearRuleSetCache) startForeground(NOTIFICATION, notification(false))
         worker.execute {
             var status = JSONObject().put("running", false)
             try {
+                val shouldStart = starting && (!clearRuleSetCache || core != null)
                 closeCore()
-                if (starting) {
+                if (clearRuleSetCache) ruleSetCacheFiles(this).forEach { file ->
+                    check(!file.isFile || file.delete() || !file.exists()) { "Could not clear rule-set cache" }
+                }
+                if (shouldStart) {
                     check(prepare(this) == null)
                     val session = checkNotNull(readJson(SESSION))
                     val nodeName = session.optString("nodeName")
                     val language = session.optString("language")
-                    val notifications = getSystemService(NotificationManager::class.java)
-                    notifications.notify(NOTIFICATION, notification(false, nodeName, language))
+                    runCatching { notifications.notify(NOTIFICATION, notification(false, nodeName, language)) }
                     val config = session.getString("configJson")
                     perApp = session.getJSONObject("perApp")
                     core = LibboxAdapter.start(this, config, this)
                     check(tunnel != null) { "A TUN inbound is required" }
                     status = JSONObject().put("running", true).put("pid", Process.myPid())
                         .put("nodeId", session.getString("nodeId")).put("startedAt", System.currentTimeMillis())
-                    notifications.notify(NOTIFICATION, notification(true, nodeName, language))
                 }
             } catch (_: Throwable) {
                 closeCore()
@@ -86,10 +100,21 @@ class ProxyVpnService : VpnService() {
                 emitLog("VPN operation failed. Check the node, TUN settings and libbox version.", "error")
             } finally {
                 publish(status.put("request", request))
-                if (!status.optBoolean("running")) stopSelf(startId)
+                if (status.optBoolean("running")) {
+                    // Publish before posting so a concurrent permission callback can always re-post.
+                    runCatching { refreshNotification() }
+                } else {
+                    stopSelf(startId)
+                }
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun refreshNotification() {
+        val session = checkNotNull(readJson(SESSION))
+        notifications.notify(NOTIFICATION,
+            notification(true, session.optString("nodeName"), session.optString("language")))
     }
 
     private fun publish(status: JSONObject) {
@@ -186,6 +211,8 @@ class ProxyVpnService : VpnService() {
         internal const val START = "org.prismflow.app.START"
         internal const val STOP = "org.prismflow.app.STOP"
         internal const val RESTART = "org.prismflow.app.RESTART"
+        internal const val REFRESH_NOTIFICATION = "org.prismflow.app.REFRESH_NOTIFICATION"
+        internal const val CLEAR_RULE_SET_CACHE = "clearRuleSetCache"
         internal const val STATUS_CHANGED = "org.prismflow.app.STATUS"
         internal const val LOG = "org.prismflow.app.LOG"
         internal const val SESSION = "vpn-session.json"
@@ -194,11 +221,17 @@ class ProxyVpnService : VpnService() {
         internal fun command(context: Context, action: String, request: String = "") =
             Intent(context, ProxyVpnService::class.java).setAction(action).putExtra("request", request)
 
+        internal fun ruleSetCacheFiles(context: Context): List<File> = with(context) {
+            listOf(File(filesDir, "vpn-core/work"), File(filesDir, "vpn-core"), File(cacheDir, "vpn-core"),
+                File(filesDir, "runtime"), File(cacheDir, "runtime"), filesDir, cacheDir)
+                .map { File(it, "cache.db") }
+        }
+
         @Suppress("DEPRECATION")
         internal fun status(context: Context): JSONObject {
             val status = context.readJson(STATUS) ?: return JSONObject().put("running", false)
             if (status.optBoolean("running")) {
-                val manager = context.getSystemService(ActivityManager::class.java)
+                val manager = checkNotNull(context.getSystemService(ActivityManager::class.java))
                 val alive = manager.getRunningServices(Int.MAX_VALUE).any {
                     it.service.className == ProxyVpnService::class.java.name && it.pid == status.optInt("pid")
                 }

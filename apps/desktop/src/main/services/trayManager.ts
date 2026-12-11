@@ -71,16 +71,18 @@ export function resolveIconPath(state: TrayColorState): string {
 export function setWindowStatusIcon(
   window: BrowserWindow,
   state: TrayColorState,
-  language: AppSettings['language'],
 ): void {
-  window.setIcon(resolveIconPath(state));
-  if (state === 'idle') {
-    window.setOverlayIcon(null, '');
-  } else {
-    const labels = trayText[language === 'en-US' ? 'en-US' : 'zh-CN'];
-    const label = state === 'tun' ? labels.modeTun : state === 'proxy' ? labels.modeProxy : labels.modeCore;
-    window.setOverlayIcon(nativeImage.createFromPath(join(__dirname, `badge-${state}.png`)), label);
-  }
+  const iconPath = resolveIconPath(state);
+  window.setIcon(iconPath);
+  if (process.platform !== 'win32') return;
+  window.setOverlayIcon(null, '');
+  window.setAppDetails({
+    appId: `net.prismflow.desktop.state.${state}`,
+    appIconPath: iconPath,
+    appIconIndex: 0,
+    relaunchDisplayName: 'PrismFlow',
+    ...(app.isPackaged ? { relaunchCommand: `"${process.execPath}"` } : {}),
+  });
 }
 
 export class TrayManager {

@@ -59,6 +59,7 @@ class ProxyBridgePlugin : Plugin() {
     private var tests: Job? = null
     private var consentPending = false
     private var qrScanPending = false
+    private var backupSavePending = false
     private var receiving = false
     private val clash by lazy { ClashApi(context) }
     private val logs = object : BroadcastReceiver() {
@@ -112,6 +113,8 @@ class ProxyBridgePlugin : Plugin() {
             } catch (error: CancellationException) {
                 call.reject("Operation cancelled")
                 throw error
+            } catch (error: WebDavClient.Failure) {
+                call.reject(error.message)
             } catch (_: Exception) {
                 call.reject("Android operation failed")
             }
@@ -181,7 +184,7 @@ class ProxyBridgePlugin : Plugin() {
             return
         }
         activity.runOnUiThread {
-            if (qrScanPending || consentPending) {
+            if (qrScanPending || consentPending || backupSavePending) {
                 call.reject("Another Android activity result is pending")
                 return@runOnUiThread
             }
@@ -247,8 +250,8 @@ class ProxyBridgePlugin : Plugin() {
             }
             val consent = VpnService.prepare(context)
             if (consent == null) start(call) else {
-                if (qrScanPending) {
-                    call.reject("A QR scan is pending")
+                if (qrScanPending || backupSavePending) {
+                    call.reject("Another Android activity result is pending")
                     return@runOnUiThread
                 }
                 consentPending = true
@@ -268,6 +271,7 @@ class ProxyBridgePlugin : Plugin() {
 
     private fun start(call: PluginCall) = run(call) {
         lifecycle.withLock {
+            (activity as? MainActivity)?.requestNotifications()
             val config = checkNotNull(call.getString("configJson"))
             val settings = checkNotNull(call.getObject("settings"))
             val perApp = normalizePerApp(settings.getJSONObject("perAppProxy"))
@@ -286,7 +290,6 @@ class ProxyBridgePlugin : Plugin() {
                 }
             }
             sendCommand(ProxyVpnService.START)
-            (activity as? MainActivity)?.requestNotifications()
             null
         }
     }
@@ -300,9 +303,10 @@ class ProxyBridgePlugin : Plugin() {
         }
     }
 
-    private suspend fun sendCommand(action: String) {
+    private suspend fun sendCommand(action: String, clearRuleSetCache: Boolean = false) {
         val request = UUID.randomUUID().toString()
         val intent = ProxyVpnService.command(context, action, request)
+        if (clearRuleSetCache) intent.putExtra(ProxyVpnService.CLEAR_RULE_SET_CACHE, true)
         if (action == ProxyVpnService.START) context.startForegroundService(intent) else context.startService(intent)
         val completed = withTimeoutOrNull(25_000L) {
             var reply: JSONObject?
@@ -313,6 +317,78 @@ class ProxyBridgePlugin : Plugin() {
             reply
         }
         check(completed != null && !completed.has("error"))
+    }
+
+    @PluginMethod fun webdavTest(call: PluginCall) = io(call) {
+        WebDavClient.test(checkNotNull(call.getObject("config")))
+    }
+
+    @PluginMethod fun webdavUpload(call: PluginCall) = io(call) {
+        WebDavClient.upload(checkNotNull(call.getObject("config")), checkNotNull(call.getString("payload")))
+    }
+
+    @PluginMethod fun webdavDownload(call: PluginCall) = io(call) {
+        WebDavClient.download(checkNotNull(call.getObject("config")))
+    }
+
+    @PluginMethod fun getRuleSetCacheInfo(call: PluginCall) = io(call) {
+        val cache = ProxyVpnService.ruleSetCacheFiles(context).firstOrNull { it.isFile }
+        JSObject().put("exists", cache != null).put("sizeBytes", cache?.length() ?: 0L)
+            .put("updatedAt", cache?.lastModified()?.takeIf { it > 0 } ?: JSONObject.NULL)
+    }
+
+    @PluginMethod fun refreshRuleSetCache(call: PluginCall) = run(call) {
+        lifecycle.withLock {
+            sendCommand(ProxyVpnService.RESTART, clearRuleSetCache = true)
+        }
+        null
+    }
+
+    @PluginMethod fun syncNativeTheme(call: PluginCall) = run(call) {
+        (activity as? MainActivity)?.syncTheme(checkNotNull(call.getString("theme")))
+        null
+    }
+
+    @PluginMethod fun saveBackupFile(call: PluginCall) {
+        activity.runOnUiThread {
+            if (backupSavePending || consentPending || qrScanPending) {
+                call.reject("Another Android activity result is pending")
+                return@runOnUiThread
+            }
+            if (call.getString("payload") == null) {
+                call.reject("Invalid backup payload")
+                return@runOnUiThread
+            }
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("application/json")
+                .putExtra(Intent.EXTRA_TITLE, "prismflow-backup.json")
+            backupSavePending = true
+            try {
+                startActivityForResult(call, intent, "backupFileCreated")
+            } catch (_: Exception) {
+                backupSavePending = false
+                call.reject("Could not open the document picker")
+            }
+        }
+    }
+
+    @ActivityCallback
+    private fun backupFileCreated(call: PluginCall?, result: ActivityResult) {
+        backupSavePending = false
+        if (call == null) return
+        val uri = result.data?.data
+        if (result.resultCode != Activity.RESULT_OK || uri == null) {
+            call.resolve(JSObject().put("saved", false))
+            return
+        }
+        io(call) {
+            val payload = checkNotNull(call.getString("payload"))
+            checkNotNull(context.contentResolver.openOutputStream(uri, "wt")).use {
+                it.write(payload.toByteArray(Charsets.UTF_8))
+            }
+            JSObject().put("saved", true)
+        }
     }
 
     @PluginMethod fun loadState(call: PluginCall) = io(call) {
@@ -387,13 +463,14 @@ class ProxyBridgePlugin : Plugin() {
     @PluginMethod fun closeAllConnections(call: PluginCall) = io(call) { clash.close(null); null }
 
     @PluginMethod fun readClipboard(call: PluginCall) = run(call) {
-        val clip = context.getSystemService(ClipboardManager::class.java).primaryClip
+        val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip
         JSObject().put("text", clip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty())
     }
 
     @PluginMethod fun writeClipboard(call: PluginCall) = run(call) {
         val value = checkNotNull(call.getString("text"))
-        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("PrismFlow", value))
+        val clipboard = checkNotNull(context.getSystemService(ClipboardManager::class.java))
+        clipboard.setPrimaryClip(ClipData.newPlainText("PrismFlow", value))
         null
     }
 

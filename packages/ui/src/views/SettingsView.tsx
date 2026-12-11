@@ -1,13 +1,19 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { ChevronDown, Download, ExternalLink, Search, Upload } from 'lucide-react'
-import { DEFAULT_UPDATE_REPO, isValidGithubRepo, type AppSettings, type InstalledAppInfo, type PersistedState, type UpdateCheckResult } from '@prismflow/core'
-import { exportBackup, parseBackup, validMirrorPrefix, validSettings, validUrlTestInterval } from '../backup'
-import { Button, Confirm, Empty, Field, PageTitle, Panel, Switch } from '../components/ui'
+import { useEffect, useState, type FormEvent } from 'react'
+import { ChevronDown, Download, ExternalLink, Search } from 'lucide-react'
+import { DEFAULT_UPDATE_REPO, isValidGithubRepo, type AppSettings, type InstalledAppInfo, type UpdateCheckResult } from '@prismflow/core'
+import { validMirrorPrefix, validSettings, validUrlTestInterval } from '../backup'
+import { BackupCard } from '../components/BackupCard'
+import { SettingsRow } from '../components/SettingsRow'
+import { TestUrlPickerModal, type TestUrlKind } from '../components/TestUrlPickerModal'
+import { Button, Empty, Field, PageTitle, Panel, Switch } from '../components/ui'
 import type { Message } from '../i18n'
 import { UiError, usePrism } from '../usePrism'
+import './settings.css'
 
-const delayFields = ['delayTestUrl', 'delayTestTimeoutMs', 'delayTestConcurrency'] as const
-const speedFields = ['speedTestUrl', 'speedTestTimeoutMs', 'speedTestConcurrency'] as const
+const testPanels = [
+  { kind: 'delay', title: 'delayTestSettings', urlLabel: 'delayUrlLabel', url: 'delayTestUrl', timeout: 'delayTestTimeoutMs', concurrency: 'delayTestConcurrency' },
+  { kind: 'speed', title: 'speedTestSettings', urlLabel: 'speedUrlLabel', url: 'speedTestUrl', timeout: 'speedTestTimeoutMs', concurrency: 'speedTestConcurrency' },
+] as const
 const versionLabel = (version: string) => 'v' + version.replace(/^v/, '')
 
 function UpdateCard({ repo }: { repo: string }) {
@@ -65,16 +71,14 @@ function UpdateCard({ repo }: { repo: string }) {
 }
 
 export function SettingsView() {
-  const { state, t, platform, bridge, busy, run, changeSettings, replaceState, setNotice, report } = usePrism()
+  const { state, t, platform, bridge, busy, run, changeSettings, setNotice, report } = usePrism()
   const [patch, setPatch] = useState<Partial<AppSettings>>({})
   const [admin, setAdmin] = useState<boolean>()
   const [coreVersion, setCoreVersion] = useState<string | null>()
   const [apps, setApps] = useState<InstalledAppInfo[]>()
   const [platformProblem, setPlatformProblem] = useState(false)
   const [appSearch, setAppSearch] = useState('')
-  const [sanitized, setSanitized] = useState(true)
-  const [backup, setBackup] = useState<PersistedState>()
-  const input = useRef<HTMLInputElement>(null)
+  const [urlPicker, setUrlPicker] = useState<TestUrlKind>()
   const settings = { ...state.settings, ...patch }
   const windows = platform === 'windows' || platform === 'browser'
   const android = platform === 'android' || platform === 'browser'
@@ -94,8 +98,8 @@ export function SettingsView() {
     setPatch((current) => ({ ...current, [key]: value }))
   }
 
-  function numeric(key: keyof AppSettings & Message, value: number, max?: number) {
-    return <Field key={key} label={t(key)}><input type="number" min={1} max={max} required
+  function numeric(key: keyof AppSettings & Message, value: number, max?: number, label: Message = key) {
+    return <Field key={key} label={t(label)}><input type="number" min={1} max={max} required
       value={Number.isNaN(value) ? '' : value} onChange={(event) => set(key, event.target.valueAsNumber)} /></Field>
   }
 
@@ -134,29 +138,8 @@ export function SettingsView() {
     })
   }
 
-  function downloadBackup() {
-    const blob = new Blob([JSON.stringify(exportBackup(state, sanitized), null, 2)], { type: 'application/json' })
-    const url = URL.createObjectURL(blob)
-    const anchor = document.createElement('a')
-    anchor.href = url
-    anchor.download = 'prismflow-backup.json'
-    document.body.append(anchor)
-    anchor.click()
-    anchor.remove()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-  }
-
-  async function readBackup(file?: File) {
-    if (!file) return
-    try { setBackup(parseBackup(await file.text())) }
-    catch { report(new UiError('invalidBackup')) }
-  }
-
   const matchingApps = apps?.filter((app) => (app.label + ' ' + app.packageName).toLowerCase().includes(appSearch.trim().toLowerCase()))
   const appSettings = settings.perAppProxy
-  const dav = settings.webdavSync
-  const testField = (key: typeof delayFields[number] | typeof speedFields[number]) =>
-    typeof settings[key] === 'number' ? numeric(key, settings[key]) : stringField(key, settings[key], 'url')
 
   return <>
     <PageTitle title={t('settings')} />
@@ -164,8 +147,12 @@ export function SettingsView() {
       <div className="settings-grid">
         <Panel title={t('appearance')}>
           <div className="form-grid">
-            {select('theme', [['dark', 'dark'], ['light', 'light'], ['system', 'system']])}
-            <Field label={t('language')}><select value={settings.language} onChange={(event) => set('language', event.target.value as AppSettings['language'])}>
+            <Field label={t('theme')}><select value={settings.theme} disabled={busy}
+              onChange={(event) => void changeSettings({ theme: event.target.value as AppSettings['theme'] })}>
+              <option value="system">{t('system')}</option><option value="light">{t('light')}</option><option value="dark">{t('dark')}</option>
+            </select></Field>
+            <Field label={t('language')}><select value={settings.language} disabled={busy}
+              onChange={(event) => void changeSettings({ language: event.target.value as AppSettings['language'] })}>
               <option value="zh-CN">简体中文</option><option value="en-US">English</option></select></Field>
           </div>
         </Panel>
@@ -176,6 +163,13 @@ export function SettingsView() {
             <Switch label={t('allowLan')} checked={settings.allowLan} onChange={(value) => set('allowLan', value)} />
           </div>
         </Panel>
+        {testPanels.map(({ kind, title, urlLabel, url, timeout, concurrency }) => <Panel key={kind} title={t(title)}>
+          <SettingsRow label={t(urlLabel)} value={settings[url]} disabled={busy} onClick={() => setUrlPicker(kind)} />
+          <div className="form-grid test-number-fields">
+            {numeric(timeout, settings[timeout], undefined, 'testTimeout')}
+            {numeric(concurrency, settings[concurrency], undefined, 'testConcurrency')}
+          </div>
+        </Panel>)}
         <UpdateCard repo={settings.updateRepo?.trim() || DEFAULT_UPDATE_REPO} />
         {windows && <Panel title={t('windows')}>
           <div className="form-grid">
@@ -206,19 +200,6 @@ export function SettingsView() {
             </fieldset> : <Empty title={t(apps ? 'emptyApps' : platformProblem ? 'failed' : 'loading')} />}
           </div>
         </Panel>}
-        <Panel title={t('webdav')}>
-          <div className="form-grid">
-            <div className="wide"><Switch label={t('enabled')} checked={dav.enabled}
-              onChange={(value) => set('webdavSync', { ...dav, enabled: value })} /></div>
-            <Field label={t('endpoint')}><input type="url" value={dav.endpoint} required={dav.enabled}
-              onChange={(event) => set('webdavSync', { ...dav, endpoint: event.target.value })} /></Field>
-            <Field label={t('username')}><input value={dav.username} autoComplete="off"
-              onChange={(event) => set('webdavSync', { ...dav, username: event.target.value })} /></Field>
-            <Field label={t('remotePath')}><input value={dav.remotePath} required={dav.enabled}
-              onChange={(event) => set('webdavSync', { ...dav, remotePath: event.target.value })} /></Field>
-          </div>
-          <p className="muted settings-note">{t('webdavNote')}</p>
-        </Panel>
         <details className="settings-advanced span-two" onInvalidCapture={(event) => { event.currentTarget.open = true }}>
           <summary>{t('advancedSettings')}<ChevronDown size={18} aria-hidden="true" /></summary>
           <div className="settings-advanced-content">
@@ -236,10 +217,6 @@ export function SettingsView() {
                 <Switch label={t('fakeIpEnabled')} checked={settings.fakeIpEnabled} onChange={(value) => set('fakeIpEnabled', value)} />
               </div>
             </Panel>
-            <Panel title={t('tests')}>
-              <div className="test-settings">{[delayFields, speedFields].map((fields) =>
-                <div key={fields[0]} className="form-grid test-inputs">{fields.map(testField)}</div>)}</div>
-            </Panel>
             <Panel title={t('updateRepo')}>
               <input aria-label={t('updateRepo')} value={settings.updateRepo ?? ''} placeholder={DEFAULT_UPDATE_REPO}
                 spellCheck={false} autoComplete="off" onChange={(event) => set('updateRepo', event.target.value)} />
@@ -256,22 +233,8 @@ export function SettingsView() {
         {platformProblem && <p role="alert" className="danger-text">{t('failed')}</p>}
         <Button onClick={() => void updateCore()} disabled={busy}><Download size={16} />{t('updateCore')}</Button>
       </Panel>}
-      <Panel title={t('backup')}>
-        <Switch label={t('sanitized')} checked={sanitized} onChange={setSanitized} />
-        {sanitized && <p className="muted settings-note">{t('sanitizedHint')}</p>}
-        <div className="toolbar">
-          <Button onClick={downloadBackup}><Download size={16} />{t('export')}</Button>
-          <Button disabled={busy} onClick={() => input.current?.click()}><Upload size={16} />{t('importBackup')}</Button>
-          <input ref={input} type="file" hidden accept=".json,application/json" onChange={(event) => {
-            const file = event.target.files?.[0]
-            event.target.value = ''
-            void readBackup(file)
-          }} />
-        </div>
-      </Panel>
+      <BackupCard onApplied={() => setPatch({})} />
     </div>
-    {backup && <Confirm message={t('confirmReplace')} onClose={() => setBackup(undefined)} onConfirm={async () => {
-      if (await replaceState(backup)) { setPatch({}); setNotice({ key: 'saved' }) }
-    }} />}
+    {urlPicker && <TestUrlPickerModal kind={urlPicker} onClose={() => setUrlPicker(undefined)} />}
   </>
 }

@@ -2,6 +2,7 @@ import type { SingBoxConfigOptions } from '../types.js';
 
 const FAKE_IP_RANGES = { inet4_range: '198.18.0.0/15', inet6_range: '2001:2::/48' };
 export const LAN_DOMAINS = { domain: ['localhost'], domain_suffix: ['.localhost', '.local', '.lan', '.home.arpa'] };
+export const DIRECT_DNS_RESOLVER = { server: 'dns-direct', strategy: 'prefer_ipv4' } as const;
 
 function parseServerAddress(address: string): URL {
   if (address.includes('://')) return new URL(address);
@@ -78,7 +79,7 @@ export function buildDnsConfig(
     rules,
     final: directMode ? 'dns-direct' : 'dns-remote',
     independent_cache: true,
-    strategy: 'prefer_ipv4',
+    strategy: DIRECT_DNS_RESOLVER.strategy,
     reverse_mapping: true,
     ...(!modern && settings.fakeIpEnabled ? { fakeip: { enabled: true, ...FAKE_IP_RANGES } } : {}),
   };

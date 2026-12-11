@@ -1,8 +1,39 @@
 import type { AppSettings, PersistedState, ProxyNode, RoutingRule, ScenarioRule } from './types.js';
 import { isUdpOnlyProtocol } from './utils/nodes.js';
+import { geoRuleSetKey } from './utils/semver.js';
 
 export const MANUAL_GROUP_ID = 'manual';
 export const DEFAULT_UPDATE_REPO = 'baikaiwen075-dot/PrismFlow';
+
+export const DELAY_TEST_PRESETS = [
+  { name: 'Google', url: 'https://www.gstatic.com/generate_204' },
+  { name: 'Cloudflare', url: 'http://cp.cloudflare.com/generate_204' },
+  { name: 'Microsoft', url: 'http://www.msftconnecttest.com/connecttest.txt' },
+  { name: 'Amazon Web Services', url: 'https://checkip.amazonaws.com' },
+  { name: 'Ubuntu', url: 'http://connectivity-check.ubuntu.com' },
+  { name: 'Firefox', url: 'http://detectportal.firefox.com/success.txt' },
+] as const;
+
+export const SPEED_TEST_PRESETS = [
+  { name: 'Cloudflare 50 MB', url: 'https://speed.cloudflare.com/__down?bytes=52428800' },
+  { name: 'Cloudflare 100 MB', url: 'https://speed.cloudflare.com/__down?bytes=104857600' },
+  { name: 'CacheFly 50 MB', url: 'https://cachefly.cachefly.net/50mb.test' },
+  { name: 'Hetzner Ashburn 100 MB', url: 'https://ash-speed.hetzner.com/100MB.bin' },
+  { name: 'Hetzner Singapore 100 MB', url: 'https://sin-speed.hetzner.com/100MB.bin' },
+] as const;
+
+export const RULE_SET_SOURCES = [
+  { id: 'sagernet', name: 'SagerNet' },
+  { id: 'metacubex', name: 'MetaCubeX' },
+  { id: 'jsdelivr', name: 'jsDelivr' },
+] as const satisfies ReadonlyArray<{ id: NonNullable<AppSettings['ruleSetSource']>; name: string }>;
+
+export const COMMUNITY_AD_RULE_SETS = [
+  {
+    name: 'anti-AD',
+    url: 'https://raw.githubusercontent.com/privacy-protection-tools/anti-ad.github.io/master/docs/anti-ad-sing-box.srs',
+  },
+] as const;
 
 export function createDefaultSettings(): AppSettings {
   return {
@@ -13,6 +44,9 @@ export function createDefaultSettings(): AppSettings {
     bypassLan: true,
     bypassChina: false,
     blockAds: false,
+    blockWebRtcStun: true,
+    ruleSetSource: 'sagernet',
+    ruleSetUpdateInterval: '1d',
     ruleSetUrlTestInterval: '3m',
     systemProxyMode: 'keep',
     tunEnabled: false,
@@ -25,9 +59,9 @@ export function createDefaultSettings(): AppSettings {
     delayTestUrl: 'http://www.gstatic.com/generate_204',
     delayTestTimeoutMs: 5000,
     delayTestConcurrency: 8,
-    speedTestUrl: 'https://speed.cloudflare.com/__down?bytes=10485760',
+    speedTestUrl: SPEED_TEST_PRESETS[0].url,
     speedTestTimeoutMs: 15000,
-    speedTestConcurrency: 2,
+    speedTestConcurrency: 1,
     theme: 'system',
     language: 'zh-CN',
     perAppProxy: { mode: 'all', packages: [] },
@@ -101,7 +135,7 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === 'string');
 }
 
-function isScenario(value: unknown): value is ScenarioRule {
+export function isScenario(value: unknown): value is ScenarioRule {
   if (!isRecord(value) || typeof value.id !== 'string' || typeof value.name !== 'string' ||
     typeof value.enabled !== 'boolean' || typeof value.priority !== 'number' || !Number.isFinite(value.priority) ||
     typeof value.presetKey !== 'string' ||
@@ -117,11 +151,66 @@ function isScenario(value: unknown): value is ScenarioRule {
       (strategy === undefined || strategy === 'first' || strategy === 'urltest'));
 }
 
+function scenarioRuleSetKey(url: string): string {
+  try {
+    const { pathname } = new URL(url);
+    return geoRuleSetKey(pathname) ?? url;
+  } catch {
+    return url;
+  }
+}
+
+function mergeScenarioPresets(saved: ScenarioRule[], defaults: ScenarioRule[]): ScenarioRule[] {
+  const defaultsByKey = new Map(defaults.map((preset) => [preset.presetKey, preset]));
+  const scenarios = saved.map((scenario) => {
+    const preset = defaultsByKey.get(scenario.presetKey);
+    if (!preset) return scenario;
+    const keys = new Set(scenario.ruleSetUrls.map(scenarioRuleSetKey));
+    const addedUrls = preset.ruleSetUrls.filter((url) => !keys.has(scenarioRuleSetKey(url)));
+    const domains = scenario.extraDomainSuffixes ?? [];
+    const domainKeys = new Set(domains.map((domain) => domain.trim().toLowerCase()));
+    const addedDomains = preset.extraDomainSuffixes?.filter((domain) => !domainKeys.has(domain));
+    return {
+      ...scenario,
+      ruleSetUrls: [...scenario.ruleSetUrls, ...addedUrls],
+      ...(addedDomains?.length ? { extraDomainSuffixes: [...domains, ...addedDomains] } : {}),
+    };
+  });
+  const presetKeys = new Set(saved.map((scenario) => scenario.presetKey));
+  const ids = new Set(saved.map((scenario) => scenario.id));
+  let priority = saved.length ? saved.reduce((max, scenario) => Math.max(max, scenario.priority), -Infinity) : 0;
+  for (const preset of defaults) {
+    if (presetKeys.has(preset.presetKey)) continue;
+    let id = preset.id;
+    for (let suffix = 2; ids.has(id); suffix++) id = `${preset.id}-${suffix}`;
+    ids.add(id);
+    scenarios.push({ ...preset, id, priority: ++priority });
+  }
+  return scenarios;
+}
+
+function normalizeProbeUrls(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.flatMap((item) => {
+    if (typeof item !== 'string') return [];
+    const url = item.trim();
+    if (!/^https?:\/\//i.test(url)) return [];
+    try {
+      const { username, password } = new URL(url);
+      return username || password ? [] : [url];
+    } catch {
+      return [];
+    }
+  });
+}
+
 export function normalizePersistedState(raw: unknown): PersistedState {
   const initial = createInitialState();
   if (!isRecord(raw) || !Array.isArray(raw.nodes) || !Array.isArray(raw.groups) ||
     !Array.isArray(raw.rules) || !isRecord(raw.settings) ||
     !(raw.activeNodeId === null || typeof raw.activeNodeId === 'string')) return initial;
+  const { settings } = raw;
+  const { password, lastSyncedAt, ...webdavSync } = isRecord(settings.webdavSync) ? settings.webdavSync : {};
   return {
     ...initial,
     nodes: (raw.nodes as ProxyNode[]).map((node) =>
@@ -131,12 +220,25 @@ export function normalizePersistedState(raw: unknown): PersistedState {
     groups: raw.groups,
     rules: raw.rules,
     activeNodeId: raw.activeNodeId,
-    scenarios: Array.isArray(raw.scenarios) ? raw.scenarios.filter(isScenario) : initial.scenarios,
+    scenarios: Array.isArray(raw.scenarios)
+      ? mergeScenarioPresets(raw.scenarios.filter(isScenario), initial.scenarios ?? [])
+      : initial.scenarios,
     settings: {
-      ...initial.settings, ...raw.settings,
-      updateRepo: (typeof raw.settings.updateRepo === 'string' && raw.settings.updateRepo.trim()) || DEFAULT_UPDATE_REPO,
-      perAppProxy: { ...initial.settings.perAppProxy, ...(isRecord(raw.settings.perAppProxy) ? raw.settings.perAppProxy : {}) },
-      webdavSync: { ...initial.settings.webdavSync, ...(isRecord(raw.settings.webdavSync) ? raw.settings.webdavSync : {}) },
+      ...initial.settings, ...settings,
+      updateRepo: (typeof settings.updateRepo === 'string' && settings.updateRepo.trim()) || DEFAULT_UPDATE_REPO,
+      blockWebRtcStun: typeof settings.blockWebRtcStun === 'boolean' ? settings.blockWebRtcStun : true,
+      ruleSetSource: RULE_SET_SOURCES.find(({ id }) => id === settings.ruleSetSource)?.id ?? 'sagernet',
+      ruleSetUpdateInterval: settings.ruleSetUpdateInterval === '3d' || settings.ruleSetUpdateInterval === '7d'
+        ? settings.ruleSetUpdateInterval : '1d',
+      customDelayTestUrls: normalizeProbeUrls(settings.customDelayTestUrls),
+      customSpeedTestUrls: normalizeProbeUrls(settings.customSpeedTestUrls),
+      perAppProxy: { ...initial.settings.perAppProxy, ...(isRecord(settings.perAppProxy) ? settings.perAppProxy : {}) },
+      webdavSync: {
+        ...initial.settings.webdavSync, ...webdavSync,
+        ...(typeof password === 'string' ? { password } : {}),
+        ...(lastSyncedAt === null || (typeof lastSyncedAt === 'number' && Number.isFinite(lastSyncedAt))
+          ? { lastSyncedAt } : {}),
+      },
     },
   };
 }

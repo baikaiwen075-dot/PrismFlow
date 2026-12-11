@@ -1,7 +1,7 @@
 import { createInitialState, isUdpOnlyProtocol, isValidGithubRepo, isValidHttpsUrl, MANUAL_GROUP_ID, normalizePersistedState, parseGithubRelease,
   parseProxyUris, type ActiveConnection, type AppSettings, type CoreStatus,
   type LogEntry, type NodeTestKind, type NodeTestResult, type PrismBridge, type ProxyNode,
-  type SubscriptionGroup, type TestBatchProgress, type TrafficTick } from '@prismflow/core'
+  type SubscriptionGroup, type TestBatchProgress, type TrafficTick, type WebDavSyncConfig } from '@prismflow/core'
 import { version as appVersion } from '../../package.json'
 
 const storageKey = 'prismflow.browser.v2'
@@ -52,6 +52,22 @@ function delay(ms: number, signal: AbortSignal): Promise<boolean> {
   })
 }
 
+function webDavFile(config: WebDavSyncConfig): string {
+  const endpoint = new URL(config.endpoint.trim())
+  const authority = /^https?:\/\/([^/?#\\]+)/i.exec(config.endpoint.trim())?.[1]
+  if (!authority || authority.includes('@') || endpoint.username || endpoint.password || config.username.includes(':')) {
+    throw new Error('Invalid WebDAV endpoint or credentials')
+  }
+  const segments = config.remotePath.trim().split(/[\/\\]+/).filter(Boolean).map(decodeURIComponent)
+    .filter((segment) => segment !== '.')
+  if (!segments.length || segments.some((segment) => segment === '..' || /[\/\\\x00-\x1f\x7f]/.test(segment))) {
+    throw new Error('Invalid WebDAV remote path')
+  }
+  endpoint.pathname = endpoint.pathname.replace(/\/+$/, '') + '/' + segments.map(encodeURIComponent).join('/')
+  endpoint.hash = ''
+  return JSON.stringify([endpoint.href, config.username])
+}
+
 export function createBrowserMockBridge(): PrismBridge {
   let state = createInitialState()
   let coreVersion = '1.12.0'
@@ -73,6 +89,9 @@ export function createBrowserMockBridge(): PrismBridge {
   let timer: number | undefined
   let tick = 0
   let batch: AbortController | undefined
+  let ruleSetBytes = 0
+  let cache = { exists: false, sizeBytes: 0, updatedAt: null as number | null }
+  const backups = new Map<string, string>()
   const trafficListeners = new Set<(value: TrafficTick) => void>()
   const logListeners = new Set<(value: LogEntry) => void>()
 
@@ -99,9 +118,19 @@ export function createBrowserMockBridge(): PrismBridge {
     if (active && tick % 8 === 0) log('demoLogTraffic')
   }
 
-  async function start(nodeId: string, _config: string, settings: AppSettings) {
+  function refreshCache() {
+    cache = status.running && ruleSetBytes
+      ? { exists: true, sizeBytes: ruleSetBytes, updatedAt: Date.now() }
+      : { exists: false, sizeBytes: 0, updatedAt: null }
+  }
+
+  async function start(nodeId: string, config: string, settings: AppSettings) {
     const name = state.nodes.find((node) => node.id === nodeId)?.name ?? 'Demo'
     status = { ...status, running: true, nodeId, startedAt: Date.now() }
+    const compiled = JSON.parse(config) as { route?: { rule_set?: unknown[] } }
+    const resources = compiled.route?.rule_set
+    ruleSetBytes = resources?.length ? new TextEncoder().encode(JSON.stringify(resources)).length : 0
+    if (ruleSetBytes) refreshCache()
     traffic = { upBps: 0, downBps: 0, upTotal: 0, downTotal: 0 }
     tick = 0
     connections = ['docs', 'assets', ''].map((subdomain, index) => ({
@@ -239,5 +268,25 @@ export function createBrowserMockBridge(): PrismBridge {
     async closeAllConnections() { connections = []; log('demoLogClose') },
     async readClipboard() { return navigator.clipboard.readText() },
     async writeClipboard(value) { await navigator.clipboard.writeText(value) },
+    async webdavTest(config) {
+      try {
+        webDavFile(config)
+        return { ok: true, status: 207 }
+      } catch { return { ok: false } }
+    },
+    async webdavUpload(config, payload) {
+      JSON.parse(payload)
+      if (new TextEncoder().encode(payload).length > 16 * 1024 * 1024) throw new Error('WebDAV backup exceeds 16 MB')
+      backups.set(webDavFile(config), payload)
+      return { ok: true, syncedAt: Date.now() }
+    },
+    async webdavDownload(config) {
+      const payload = backups.get(webDavFile(config))
+      if (payload === undefined) throw new Error('WebDAV backup not found')
+      return { payload }
+    },
+    async getRuleSetCacheInfo() { return { ...cache } },
+    async refreshRuleSetCache() { refreshCache() },
+    async syncNativeTheme() {},
   }
 }

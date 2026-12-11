@@ -58,7 +58,7 @@
   --ease-hover: cubic-bezier(0, 0, 0.2, 1);
 }
 
-/* Explicit dark mode only when user manually selects "dark" in Settings (Vela neutral palette, no neon) */
+/* Neutral dark palette for explicit and system dark modes. */
 [data-theme="dark"] {
   color-scheme: dark;
   --canvas-white: #141519;
@@ -102,6 +102,53 @@
   --shadow-float: 0 4px 16px rgba(0, 0, 0, 0.28);
   --shadow-popover: 0 14px 36px rgba(0, 0, 0, 0.45);
   --shadow-sheet: 0 24px 64px rgba(0, 0, 0, 0.56);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"] {
+    color-scheme: dark;
+    --canvas-white: #141519;
+    --canvas-gray: #090a0c;
+    --surface-subtle: #1c1d22;
+    --surface-hover: #25272e;
+    --track: #2c2e36;
+    --nav-pill: #1f2128;
+
+    --ink-primary: #f5f5f7;
+    --ink-secondary: #a1a1a8;
+    --ink-muted: #72727a;
+
+    --accent: #0a84ff;
+    --accent-hover: #409cff;
+    --accent-optical: #38bdf8;
+    --accent-ink: #ffffff;
+    --accent-soft: rgba(10, 132, 255, 0.18);
+    --accent-border: rgba(10, 132, 255, 0.52);
+
+    --positive: #30d158;
+    --positive-text: #4cd964;
+    --positive-bg: rgba(48, 209, 88, 0.16);
+
+    --warning-text: #ff9f0a;
+    --warning-bg: rgba(255, 159, 10, 0.18);
+
+    --danger: #ff453a;
+    --danger-text: #ff6961;
+    --danger-bg: rgba(255, 69, 58, 0.16);
+
+    --hairline: rgba(255, 255, 255, 0.08);
+    --hairline-strong: rgba(255, 255, 255, 0.16);
+
+    --frosted-bar: rgba(20, 21, 25, 0.84);
+    --frosted-popover: rgba(28, 29, 34, 0.96);
+    --backdrop: rgba(0, 0, 0, 0.48);
+
+    --shadow-pill: 0 1px 4px rgba(0, 0, 0, 0.36);
+    --shadow-knob: 0 2px 6px rgba(0, 0, 0, 0.42);
+    --shadow-float: 0 4px 16px rgba(0, 0, 0, 0.28);
+    --shadow-popover: 0 14px 36px rgba(0, 0, 0, 0.45);
+    --shadow-sheet: 0 24px 64px rgba(0, 0, 0, 0.56);
+  }
 }
 
 * {

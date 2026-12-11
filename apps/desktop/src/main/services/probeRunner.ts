@@ -94,28 +94,50 @@ async function throughProxy(
     const timeout = AbortSignal.timeout(timeoutMs);
     const reply = await proxy.get(url, probeSignal(timeout));
     let bytesDownloaded = 0;
-    let peak = 0;
-    let sampleBytes = 0;
+    let sustainedBytes = 0;
+    let peakBytes = 0;
+    let windowBytes = 0;
+    let firstSample = 0;
+    const samples: { elapsed: number; bytes: number }[] = [];
     const bodyStart = performance.now();
-    let sampleStart = bodyStart;
+    const windowMs = Math.min(timeoutMs, 8_000);
+    const rampMs = 1_200;
+    const peakWindowMs = 500;
     const rate = (bytes: number, elapsed: number) => Math.round(bytes * 1000 / Math.max(1, elapsed));
+    let windowEnded = false;
+    const timer = setTimeout(() => {
+      windowEnded = true;
+      reply.close();
+    }, windowMs);
     try {
       for await (const chunk of reply.response) {
-        bytesDownloaded += (chunk as Buffer).length;
-        sampleBytes += (chunk as Buffer).length;
-        const now = performance.now();
-        if (now - sampleStart >= 250) {
-          peak = Math.max(peak, rate(sampleBytes, now - sampleStart));
-          sampleStart = now;
-          sampleBytes = 0;
+        const elapsed = performance.now() - bodyStart;
+        if (elapsed >= windowMs) {
+          windowEnded = true;
+          break;
         }
+        const bytes = (chunk as Buffer).length;
+        bytesDownloaded += bytes;
+        if (elapsed >= rampMs) sustainedBytes += bytes;
+        while (firstSample < samples.length && elapsed - samples[firstSample].elapsed >= peakWindowMs) {
+          windowBytes -= samples[firstSample++].bytes;
+        }
+        samples.push({ elapsed, bytes });
+        windowBytes += bytes;
+        peakBytes = Math.max(peakBytes, windowBytes);
       }
     } catch (error) {
-      if (signal.aborted || !timeout.aborted || bytesDownloaded === 0) throw error;
+      if (signal.aborted || (!windowEnded && !timeout.aborted)) throw error;
+    } finally {
+      clearTimeout(timer);
+      reply.close();
     }
-    const end = performance.now();
-    const bytesPerSecond = rate(bytesDownloaded, end - bodyStart);
-    const peakBytesPerSecond = Math.max(peak, bytesPerSecond, rate(sampleBytes, end - sampleStart));
+    if (bytesDownloaded === 0 && (windowEnded || timeout.aborted)) {
+      throw new Error('Download timed out before receiving data');
+    }
+    const elapsed = windowEnded ? windowMs : Math.min(windowMs, performance.now() - bodyStart);
+    const bytesPerSecond = elapsed > 2_000 ? rate(sustainedBytes, elapsed - rampMs) : rate(bytesDownloaded, elapsed);
+    const peakBytesPerSecond = rate(peakBytes, Math.min(elapsed, peakWindowMs));
     return { nodeId, kind, bytesDownloaded, bytesPerSecond, peakBytesPerSecond };
   } finally {
     proxy.close();

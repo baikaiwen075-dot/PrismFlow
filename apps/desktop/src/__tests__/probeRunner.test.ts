@@ -162,6 +162,31 @@ describe('ProbeRunner', () => {
     expect(stop).toHaveBeenCalledOnce();
   });
 
+  it('excludes the ramp, computes a 500 ms sliding peak, and closes an unfinished download at eight seconds', async () => {
+    const close = vi.fn();
+    const rampBytes = 1024;
+    const burstBytes = 16_384;
+    const { runner, stop } = proxyStub(async (_req, res) => {
+      res.once('close', close);
+      res.write(Buffer.alloc(rampBytes));
+      await sleep(1_400);
+      res.write(Buffer.alloc(burstBytes));
+      await sleep(150);
+      res.write(Buffer.alloc(burstBytes));
+    });
+
+    const [result] = await runner.testDownloadSpeed(synthetic(1), {
+      ...createDefaultSettings(), speedTestUrl: 'http://example.com/stream', speedTestTimeoutMs: 9_500,
+    });
+
+    expect(result).toEqual({
+      nodeId: '0', kind: 'speed', bytesDownloaded: rampBytes + burstBytes * 2,
+      bytesPerSecond: Math.round(burstBytes * 2 / 6.8), peakBytesPerSecond: burstBytes * 4,
+    });
+    await expect.poll(() => close.mock.calls.length).toBe(1);
+    expect(stop).toHaveBeenCalledOnce();
+  }, 11_000);
+
   it('reports partial throughput on timeout and cancels stalled batches before emitting results', async () => {
     let captured = 0;
     const { runner, stop } = proxyStub((_req, res) => {
@@ -171,6 +196,7 @@ describe('ProbeRunner', () => {
     const settings = { ...createDefaultSettings(), speedTestUrl: 'http://example.com/stream' };
     const [result] = await runner.testDownloadSpeed(synthetic(1), { ...settings, speedTestTimeoutMs: 150 });
     expect(result).toMatchObject({ kind: 'speed', bytesDownloaded: 8192, bytesPerSecond: expect.any(Number) });
+    expect(result).not.toHaveProperty('error');
     const progress = vi.fn();
     const batch = runner.testDownloadSpeed(synthetic(3), { ...settings, speedTestConcurrency: 1 }, progress);
     await expect.poll(() => captured).toBe(2);

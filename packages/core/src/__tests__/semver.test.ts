@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { applyRuleSetMirror, compareSemver, isValidGithubRepo, isValidHttpsUrl, parseGithubRelease } from '../utils/semver.js';
+import {
+  applyRuleSetMirror, compareSemver, isValidGithubRepo, isValidHttpsUrl, parseGithubRelease, resolveRuleSetSourceUrl,
+} from '../utils/semver.js';
 
 describe('compareSemver', () => {
   it('orders numeric and prerelease components and ignores build metadata', () => {
@@ -43,6 +45,17 @@ describe('repository and HTTPS validation', () => {
     expect(applyRuleSetMirror(url, 'https://example.net/#fragment')).toBe(url);
     expect(applyRuleSetMirror(url, 'http://example.net/')).toBe(url);
     expect(applyRuleSetMirror(url)).toBe(url);
+  });
+
+  it('rewrites only SagerNet files on the designated branch and preserves query parameters', () => {
+    const official = 'https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs?version=2';
+    expect(resolveRuleSetSourceUrl(official, 'sagernet')).toBe(official);
+    expect(resolveRuleSetSourceUrl(official, 'metacubex'))
+      .toBe('https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs?version=2');
+    for (const custom of [official.replace('/SagerNet/', '/example/'), official.replace('/rule-set/', '/custom/'),
+      'https://example.com/geosite-cn.srs', 'https://example.com/mirror/' + official]) {
+      expect(resolveRuleSetSourceUrl(custom, 'jsdelivr')).toBe(custom);
+    }
   });
 });
 

@@ -4,6 +4,7 @@ import type { ProxyNode, RouteTarget, RoutingRule, SubscriptionGroup } from '@pr
 import { Button, Confirm, Empty, Field, Modal, PageTitle, Panel, Switch } from '../components/ui'
 import { id, matchTypes, routingModes, ruleActions, validRuleValues } from '../model'
 import { usePrism } from '../usePrism'
+import { RuleSetManager } from './RuleSetManager'
 import { readTarget, RouteTargetSelect, ScenarioRouting } from './ScenarioRouting'
 
 const modeInfo = {
@@ -96,7 +97,10 @@ export function RulesView() {
     <Panel title={t('presets')} className="presets"><div className="toolbar">
       {(['bypassLan', 'bypassChina', 'blockAds'] as const).map((key) => <Switch key={key} label={t(key)} checked={state.settings[key]}
         disabled={busy} onChange={(value) => void changeSettings({ [key]: value })} />)}
+      <Switch label={t('blockWebRtcStun')} checked={state.settings.blockWebRtcStun !== false} disabled={busy}
+        onChange={(blockWebRtcStun) => void changeSettings({ blockWebRtcStun })} />
     </div></Panel>
+    <RuleSetManager />
     <ScenarioRouting />
     <section className="card rules-panel">
       <div className="panel-heading"><h2>{t('customRules')}</h2><Button className="primary" onClick={() => setEditor({

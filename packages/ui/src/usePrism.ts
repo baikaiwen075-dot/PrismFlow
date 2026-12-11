@@ -10,6 +10,13 @@ export class UiError extends Error {
   constructor(readonly key: Message) { super(key) }
 }
 
+const coreSettingKeys = [
+  'mixedPort', 'clashApiPort', 'allowLan', 'routingMode', 'bypassLan', 'bypassChina', 'blockAds',
+  'blockWebRtcStun', 'ruleSetSource', 'ruleSetUpdateInterval', 'ruleSetMirrorPrefix', 'ruleSetUrlTestInterval',
+  'chinaRuleSetUrls', 'adRuleSetUrls', 'systemProxyMode', 'tunEnabled', 'tunStack', 'tunMtu',
+  'dnsRemote', 'dnsDirect', 'fakeIpEnabled', 'perAppProxy',
+] as const satisfies readonly (keyof AppSettings)[]
+
 function clearRemovedTargets(state: PersistedState, nodeIds: ReadonlySet<string>, groupId?: string): PersistedState {
   const removedNode = (targetId?: string) => targetId !== undefined && nodeIds.has(targetId)
   const removedGroup = (targetId?: string) => groupId !== undefined && targetId === groupId
@@ -101,11 +108,22 @@ export function usePrismController() {
   }, [bridge, refreshStatus])
 
   useEffect(() => {
-    document.documentElement.dataset.theme = state.settings.theme
-    document.documentElement.lang = state.settings.language
+    const { theme } = state.settings
+    document.documentElement.dataset.theme = theme
+    const darkScheme = theme === 'system' ? window.matchMedia('(prefers-color-scheme: dark)') : undefined
     const meta = document.querySelector('meta[name="theme-color"]')
-    if (meta) meta.setAttribute('content', state.settings.theme === 'dark' ? '#141519' : '#FFFFFF')
-  }, [state.settings.theme, state.settings.language])
+    const updateThemeColor = () => {
+      meta?.setAttribute('content', theme === 'dark' || darkScheme?.matches ? '#141519' : '#FFFFFF')
+    }
+    updateThemeColor()
+    darkScheme?.addEventListener('change', updateThemeColor)
+    if (ready) void bridge.syncNativeTheme?.(theme).catch(() => {})
+    return () => darkScheme?.removeEventListener('change', updateThemeColor)
+  }, [bridge, ready, state.settings.theme])
+
+  useEffect(() => {
+    document.documentElement.lang = state.settings.language
+  }, [state.settings.language])
 
   useEffect(() => {
     if (!notice || notice.error) return
@@ -155,27 +173,35 @@ export function usePrismController() {
     commit((latest) => ({ ...latest, activeNodeId: node.id }))
   })
 
-  const changeSettings = (patch: Partial<AppSettings>) => run(async () => {
+  const changeSettings = async (patch: Partial<AppSettings>) => {
     const current = stateRef.current
     const settings = { ...current.settings, ...patch }
-    const changed = <K extends keyof AppSettings>(key: K) => JSON.stringify(settings[key]) !== JSON.stringify(current.settings[key])
-    const runtime = ['mixedPort', 'clashApiPort', 'allowLan', 'routingMode', 'tunEnabled', 'tunStack', 'tunMtu',
-      'dnsRemote', 'dnsDirect', 'fakeIpEnabled', 'bypassLan', 'bypassChina', 'blockAds',
-      'chinaRuleSetUrls', 'adRuleSetUrls', 'perAppProxy', 'ruleSetUrlTestInterval', 'ruleSetMirrorPrefix'] as const
-    const node = current.nodes.find(({ id }) => id === statusRef.current.nodeId)
-    if (changed('perAppProxy') && ['browser', 'android'].includes(platform.platform)) {
-      await bridge.setPerAppProxy(settings.perAppProxy)
+    const changed = (key: keyof AppSettings) => JSON.stringify(settings[key]) !== JSON.stringify(current.settings[key])
+    const changedKeys = (Object.keys(patch) as (keyof AppSettings)[]).filter(changed)
+    if (!changedKeys.length) return true
+    if (!coreSettingKeys.some(changed)) {
+      commit((latest) => ({ ...latest, settings: { ...latest.settings, ...patch } }))
+      return true
     }
-    if (node && statusRef.current.running && runtime.some(changed)) {
-      const { mode, packages } = settings.perAppProxy
-      if (platform.platform === 'android' && mode === 'include' && packages.length === 0) await bridge.stopProxy()
-      else await configure(node, { ...current, settings })
-    }
-    if (['browser', 'windows'].includes(platform.platform) && (changed('systemProxyMode') || changed('mixedPort'))) {
-      await bridge.setSystemProxy(settings.systemProxyMode, '127.0.0.1', settings.mixedPort)
-    }
-    commit((latest) => ({ ...latest, settings }))
-  })
+    return run(async () => {
+      const node = current.nodes.find(({ id }) => id === statusRef.current.nodeId)
+      if (changed('perAppProxy') && ['browser', 'android'].includes(platform.platform)) {
+        await bridge.setPerAppProxy(settings.perAppProxy)
+      }
+      if (node && statusRef.current.running) {
+        const { mode, packages } = settings.perAppProxy
+        if (platform.platform === 'android' && mode === 'include' && packages.length === 0) await bridge.stopProxy()
+        else await configure(node, { ...current, settings })
+      } else if (['browser', 'windows'].includes(platform.platform) && (changed('systemProxyMode') || changed('mixedPort'))) {
+        await bridge.setSystemProxy(settings.systemProxyMode, '127.0.0.1', settings.mixedPort)
+      }
+      commit((latest) => {
+        const applied = Object.fromEntries(changedKeys.filter((key) => latest.settings[key] === current.settings[key])
+          .map((key) => [key, settings[key]]))
+        return { ...latest, settings: { ...latest.settings, ...applied } }
+      })
+    })
+  }
 
   const changeRules = (edit: (rules: RoutingRule[]) => RoutingRule[]) => run(async () => {
     const current = stateRef.current

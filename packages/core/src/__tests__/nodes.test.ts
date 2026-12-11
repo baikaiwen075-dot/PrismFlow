@@ -170,7 +170,11 @@ describe('core defaults', () => {
         delayTestTimeoutMs: 5000,
         delayTestConcurrency: 8,
         speedTestTimeoutMs: 15000,
-        speedTestConcurrency: 2,
+        speedTestConcurrency: 1,
+        speedTestUrl: 'https://speed.cloudflare.com/__down?bytes=52428800',
+        blockWebRtcStun: true,
+        ruleSetSource: 'sagernet',
+        ruleSetUpdateInterval: '1d',
         language: 'zh-CN',
       },
     });
@@ -179,6 +183,25 @@ describe('core defaults', () => {
     expect(createDefaultRules()).not.toBe(state.rules);
     state.settings.perAppProxy.packages.push('example.fixture');
     expect(createInitialState().settings.perAppProxy.packages).toEqual([]);
+  });
+
+  it('normalizes new options from older state and filters malformed probe URLs', () => {
+    const state = createInitialState();
+    const load = (settings: unknown) => normalizePersistedState({ ...state, settings }).settings;
+    for (const settings of [{}, { blockWebRtcStun: 0, ruleSetSource: 'unknown', ruleSetUpdateInterval: '0d' }]) {
+      expect(load(settings)).toMatchObject({ blockWebRtcStun: true, ruleSetSource: 'sagernet', ruleSetUpdateInterval: '1d' });
+    }
+    expect(load({
+      blockWebRtcStun: false, ruleSetSource: 'jsdelivr', ruleSetUpdateInterval: '7d',
+      customDelayTestUrls: [null, 123, ' ', ' https://example.com/test ', 'ftp://example.com/file'],
+      customSpeedTestUrls: ['http://example.com/file', 'https://fixture:secret@example.com/file', 'broken'],
+      webdavSync: { password: 'synthetic', lastSyncedAt: 105 },
+    })).toMatchObject({
+      blockWebRtcStun: false, ruleSetSource: 'jsdelivr', ruleSetUpdateInterval: '7d',
+      customDelayTestUrls: ['https://example.com/test'], customSpeedTestUrls: ['http://example.com/file'],
+      webdavSync: { password: 'synthetic', lastSyncedAt: 105 },
+    });
+    expect(load({ webdavSync: { password: 20, lastSyncedAt: Infinity } }).webdavSync).toEqual(state.settings.webdavSync);
   });
 
   it('formats bytes and speeds and handles missing measurements represented by non-finite or negative values', () => {

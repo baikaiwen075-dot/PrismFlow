@@ -149,6 +149,8 @@ export interface WebDavSyncConfig {
   endpoint: string;
   username: string;
   remotePath: string;
+  password?: string;
+  lastSyncedAt?: number | null;
 }
 
 export interface AppSettings {
@@ -159,8 +161,11 @@ export interface AppSettings {
   bypassLan: boolean;
   bypassChina: boolean;
   blockAds: boolean;
+  blockWebRtcStun?: boolean;
   chinaRuleSetUrls?: string[];
   adRuleSetUrls?: string[];
+  ruleSetSource?: 'sagernet' | 'metacubex' | 'jsdelivr';
+  ruleSetUpdateInterval?: '1d' | '3d' | '7d';
   updateRepo?: string;
   ruleSetUrlTestInterval?: string;
   ruleSetMirrorPrefix?: string;
@@ -174,9 +179,11 @@ export interface AppSettings {
   delayTestUrl: string;
   delayTestTimeoutMs: number;
   delayTestConcurrency: number;
+  customDelayTestUrls?: string[];
   speedTestUrl: string;
   speedTestTimeoutMs: number;
   speedTestConcurrency: number;
+  customSpeedTestUrls?: string[];
   theme: 'system' | 'dark' | 'light';
   language: 'zh-CN' | 'en-US';
   perAppProxy: PerAppProxyConfig;
@@ -323,6 +330,13 @@ export interface PrismBridge {
   closeAllConnections(): Promise<void>;
   readClipboard(): Promise<string>;
   writeClipboard(text: string): Promise<void>;
+  saveBackupFile?(payload: string): Promise<{ saved: boolean }>;
+  webdavTest?(config: WebDavSyncConfig): Promise<{ ok: boolean; status?: number; message?: string }>;
+  webdavUpload?(config: WebDavSyncConfig, payload: string): Promise<{ ok: boolean; syncedAt: number }>;
+  webdavDownload?(config: WebDavSyncConfig): Promise<{ payload: string }>;
+  getRuleSetCacheInfo?(): Promise<{ exists: boolean; sizeBytes: number; updatedAt: number | null }>;
+  refreshRuleSetCache?(): Promise<void>;
+  syncNativeTheme?(theme: AppSettings['theme']): Promise<void>;
 }
 
 export interface SingBoxConfigOptions {

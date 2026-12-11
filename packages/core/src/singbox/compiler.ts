@@ -2,8 +2,8 @@ import type {
   CoreEngineAdapter, ProbeBatchConfigOptions, ProbeBatchConfigResult, RoutingRule,
   ProxyNode, RouteTarget, SingBoxConfigOptions,
 } from '../types.js';
-import { applyRuleSetMirror, isValidHttpsUrl } from '../utils/semver.js';
-import { buildDnsConfig, LAN_DOMAINS } from './dns.js';
+import { applyRuleSetMirror, geoRuleSetKey, isValidHttpsUrl, resolveRuleSetSourceUrl } from '../utils/semver.js';
+import { buildDnsConfig, DIRECT_DNS_RESOLVER, LAN_DOMAINS } from './dns.js';
 import { buildOutboundFromNode, buildWireGuardEndpoint, isUsableSecondaryNode } from './outbound.js';
 
 export { buildOutboundFromNode } from './outbound.js';
@@ -159,11 +159,15 @@ function buildRouting(
 ) {
   const modern = schema === 'modern';
   const hijackDns = modern ? { action: 'hijack-dns' } : routeTo('dns-out');
-  const routeRules: Array<Record<string, unknown>> = [];
-  if (settings.tunEnabled) {
-    routeRules.push({ inbound: TUN_TAG, action: 'sniff' }, { protocol: 'dns', ...hijackDns });
-  }
+  const routeRules: Array<Record<string, unknown>> = [{ action: 'sniff' }];
+  if (settings.tunEnabled) routeRules.push({ protocol: 'dns', ...hijackDns });
   routeRules.push({ port: 53, ...hijackDns });
+  if (settings.routingMode !== 'direct' && settings.blockWebRtcStun !== false) {
+    routeRules.push(
+      { protocol: 'stun', ...block(modern) },
+      { network: 'udp', port: [3478, 5349, 19302], ...block(modern) },
+    );
+  }
   let chinaDnsTags: string[] = [];
   const aiDomains = new Set<string>();
   const ruleSets = new Map<string, Record<string, unknown> & { tag: string }>();
@@ -174,12 +178,12 @@ function buildRouting(
       if (!isValidHttpsUrl(input)) continue;
       const source = new URL(input);
       if (!source.pathname.toLowerCase().endsWith('.srs') || source.hash || (match && !match(source))) continue;
-      const url = applyRuleSetMirror(source.href, settings.ruleSetMirrorPrefix);
+      const url = applyRuleSetMirror(resolveRuleSetSourceUrl(source.href, settings.ruleSetSource), settings.ruleSetMirrorPrefix);
       let entry = ruleSets.get(url);
       if (!entry) {
         entry = {
           type: 'remote', format: 'binary', tag: url === CHINA_GEOSITE_URL ? 'china-geosite' : ruleSetTag(url), url,
-          download_detour: 'proxy', update_interval: '1d',
+          download_detour: 'proxy', update_interval: settings.ruleSetUpdateInterval ?? '1d',
         };
         ruleSets.set(url, entry);
       }
@@ -204,7 +208,7 @@ function buildRouting(
     }
   }
   if (settings.bypassLan && settings.routingMode !== 'direct') {
-    routeRules.push({ ip_is_private: true, ...LAN_DOMAINS, ...routeTo('direct') });
+    routeRules.push({ ...LAN_DOMAINS, ...routeTo('direct') }, { ip_is_private: true, ...routeTo('direct') });
   }
   if (settings.routingMode === 'rule') {
     if (settings.blockAds) addPreset(settings.adRuleSetUrls ?? AD_RULE_SETS, block(modern));
@@ -219,8 +223,13 @@ function buildRouting(
     }
     if (settings.bypassChina) {
       const urls = settings.chinaRuleSetUrls ?? CHINA_RULE_SETS;
-      addPreset(urls, routeTo('direct'));
-      chinaDnsTags = tagsFor(urls, (source) => source.pathname.toLowerCase().endsWith('/geosite-cn.srs'));
+      const isGeosite = (source: URL) => geoRuleSetKey(source.pathname)?.startsWith('geosite-') === true;
+      const domainTags = tagsFor(urls, isGeosite);
+      const otherTags = tagsFor(urls, (source) => !isGeosite(source));
+      for (const tags of [domainTags, otherTags]) {
+        if (tags.length) routeRules.push({ rule_set: tags, ...routeTo('direct') });
+      }
+      chinaDnsTags = tagsFor(urls, (source) => geoRuleSetKey(source.pathname) === 'geosite-cn');
     }
   }
   const route = {
@@ -228,7 +237,7 @@ function buildRouting(
     final: settings.routingMode === 'direct' ? 'direct' : 'proxy',
     ...(ruleSets.size ? { rule_set: [...ruleSets.values()] } : {}),
     ...(settings.tunEnabled && platform !== 'android' ? { auto_detect_interface: true } : {}),
-    ...(modern ? { default_domain_resolver: 'dns-direct' } : {}),
+    ...(modern ? { default_domain_resolver: DIRECT_DNS_RESOLVER } : {}),
   };
   return { route, chinaDnsTags, aiDomains: [...aiDomains] };
 }

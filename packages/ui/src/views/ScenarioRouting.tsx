@@ -40,14 +40,15 @@ export function RouteTargetSelect({ target, label, proxyOnly, disabled, onChange
 }
 
 const presets = createDefaultScenarioRules()
-const presetLabels: Partial<Record<ScenarioRule['presetKey'], Message>> = {
+const presetLabels: Record<Exclude<ScenarioRule['presetKey'], 'custom'>, Message> = {
   ai: 'scenarioAi', youtube: 'scenarioYoutube', streaming: 'scenarioStreaming', github: 'scenarioGithub',
+  google: 'scenarioGoogle', telegram: 'scenarioTelegram',
 }
 
 function scenarioName(scenario: ScenarioRule, t: Translate) {
-  const label = presetLabels[scenario.presetKey]
-  return label && presets.some(({ presetKey, name }) => presetKey === scenario.presetKey && name === scenario.name)
-    ? t(label) : scenario.name
+  return scenario.presetKey !== 'custom'
+    && presets.some(({ presetKey, name }) => presetKey === scenario.presetKey && name === scenario.name)
+    ? t(presetLabels[scenario.presetKey]) : scenario.name
 }
 
 function ScenarioEditor({ scenario, onClose }: { scenario: ScenarioRule; onClose: () => void }) {

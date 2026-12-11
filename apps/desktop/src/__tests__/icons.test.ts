@@ -1,8 +1,14 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inflateSync } from 'node:zlib';
-import { expect, it } from 'vitest';
+import { beforeAll, expect, it, vi } from 'vitest';
+import { setWindowStatusIcon, type TrayColorState } from '../main/services/trayManager';
+
+vi.mock('electron', () => ({
+  app: { isPackaged: true, getAppPath: () => fileURLToPath(new URL('../../', import.meta.url)) },
+}));
 
 const dist = new URL('../../dist/', import.meta.url);
 const colors = {
@@ -20,10 +26,13 @@ function rgba(png: Buffer, width: number, x: number, y: number): number[] {
   return [...pixels.subarray(offset, offset + 4)];
 }
 
-it('builds four state ICOs with valid 16, 32, 48 and 256 px PNG frames and three overlay badges', () => {
+beforeAll(() => {
   execFileSync(process.execPath, [fileURLToPath(new URL('../../scripts/build.mjs', import.meta.url))], {
     windowsHide: true,
   });
+}, 15_000);
+
+it('builds four state ICOs with valid 16, 32, 48 and 256 px PNG frames', () => {
   for (const [state, color] of Object.entries(colors)) {
     const ico = readFileSync(new URL('icons/' + state + '.ico', dist));
     expect([...ico.subarray(0, 6)]).toEqual([0, 0, 1, 0, 4, 0]);
@@ -43,11 +52,31 @@ it('builds four state ICOs with valid 16, 32, 48 and 256 px PNG frames and three
     expect(end).toBe(ico.length);
     if (state === 'idle') {
       expect(readFileSync(new URL('icon.ico', dist)).equals(ico)).toBe(true);
-    } else {
-      const badge = readFileSync(new URL('badge-' + state + '.png', dist));
-      expect([badge.readUInt32BE(16), badge.readUInt32BE(20)]).toEqual([16, 16]);
-      expect(rgba(badge, 16, 8, 8)).toEqual([...color, 255]);
-      expect(rgba(badge, 16, 2, 8)).toEqual([255, 255, 255, 255]);
     }
   }
-}, 15_000);
+});
+
+it('applies the full state icon and a matching Windows taskbar app ID without overlays', () => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  const resources = Object.getOwnPropertyDescriptor(process, 'resourcesPath');
+  const resourcesPath = fileURLToPath(dist);
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  Object.defineProperty(process, 'resourcesPath', { configurable: true, value: resourcesPath });
+  try {
+    const window = { setIcon: vi.fn(), setOverlayIcon: vi.fn(), setAppDetails: vi.fn() };
+    for (const state of Object.keys(colors) as TrayColorState[]) {
+      setWindowStatusIcon(window as unknown as Electron.BrowserWindow, state);
+      const path = join(resourcesPath, 'icons', `${state}.ico`);
+      expect(window.setIcon).toHaveBeenLastCalledWith(path);
+      expect(window.setOverlayIcon).toHaveBeenLastCalledWith(null, '');
+      expect(window.setAppDetails).toHaveBeenLastCalledWith({
+        appId: `net.prismflow.desktop.state.${state}`, appIconPath: path, appIconIndex: 0,
+        relaunchDisplayName: 'PrismFlow', relaunchCommand: `"${process.execPath}"`,
+      });
+    }
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+    if (resources) Object.defineProperty(process, 'resourcesPath', resources);
+    else Reflect.deleteProperty(process, 'resourcesPath');
+  }
+});

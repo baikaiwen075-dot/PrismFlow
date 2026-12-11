@@ -34,7 +34,7 @@ describe('StateStore', () => {
     expect((await new StateStore(path).load()).settings).toEqual({ ...state.settings, mixedPort: 9999 });
   });
 
-  it('upgrades legacy state in memory and preserves explicitly empty scenario lists', async () => {
+  it('upgrades legacy state in memory and fills empty scenario lists with disabled defaults', async () => {
     const path = await temporaryDirectory();
     const store = new StateStore(path);
     const state = createInitialState();
@@ -47,7 +47,7 @@ describe('StateStore', () => {
     });
     expect(await readFile(join(path, 'state.json'), 'utf8')).toBe(legacy);
     await store.save({ ...state, scenarios: [] });
-    expect((await store.load()).scenarios).toEqual([]);
+    expect((await store.load()).scenarios).toEqual(state.scenarios);
   });
 
   it('retains valid saved scenario edits alongside malformed entries', async () => {
@@ -56,6 +56,6 @@ describe('StateStore', () => {
     await writeFile(join(path, 'state.json'), JSON.stringify({
       ...createInitialState(), scenarios: [null, configured, { ...configured, target: { type: 'group' } }],
     }));
-    expect((await new StateStore(path).load()).scenarios).toEqual([configured]);
+    expect((await new StateStore(path).load()).scenarios).toEqual([configured, ...createDefaultScenarioRules().slice(1)]);
   });
 });

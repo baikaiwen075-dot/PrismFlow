@@ -5,8 +5,12 @@ import android.os.SystemClock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.ResponseBody
 import org.json.JSONObject
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -14,6 +18,7 @@ import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URL
+import java.util.concurrent.TimeUnit
 
 internal fun httpUrl(value: String): URL = URL(value).also {
     require(it.protocol in setOf("http", "https") && it.host.isNotEmpty() && it.userInfo == null)
@@ -24,6 +29,8 @@ internal inline fun <T> HttpURLConnection.useConnection(block: (HttpURLConnectio
 
 internal object NodeProbes {
     private val loopback = InetAddress.getByName("127.0.0.1")
+    private val speedClient = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+        .retryOnConnectionFailure(false).build()
 
     fun tcping(node: JSONObject, timeout: Int): JSONObject {
         if (node.getString("protocol") in listOf("hysteria2", "tuic", "wireguard")) {
@@ -42,16 +49,21 @@ internal object NodeProbes {
         inbound.put("listen_port", port)
         LibboxAdapter.start(context, config.toString()).use {
             val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress(loopback, port))
+            if (speed) {
+                val client = speedClient.newBuilder().proxy(proxy)
+                    .connectTimeout(timeout.toLong(), TimeUnit.MILLISECONDS)
+                    .readTimeout(timeout.toLong(), TimeUnit.MILLISECONDS).build()
+                val request = Request.Builder().url(url).header("Accept-Encoding", "identity").build()
+                return client.newCall(request).execute().use { response ->
+                    check(response.isSuccessful) { "Probe returned an HTTP error" }
+                    download(checkNotNull(response.body), minOf(timeout, 8_000).toLong())
+                }
+            }
             fun connect() = (url.openConnection(proxy) as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 connectTimeout = timeout
                 readTimeout = timeout
                 setRequestProperty("Accept-Encoding", "identity")
-            }
-            if (speed) return connect().useConnection {
-                val started = SystemClock.elapsedRealtime()
-                checkResponse(it)
-                download(it, started, timeout)
             }
 
             val warmUp = connect()
@@ -90,31 +102,44 @@ internal object NodeProbes {
         if (connection.responseCode !in 200..299) throw IOException("Probe returned an HTTP error")
     }
 
-    private suspend fun download(connection: HttpURLConnection, started: Long, timeout: Int): JSONObject {
+    private suspend fun download(body: ResponseBody, windowMs: Long): JSONObject {
+        val rampMs = 1_200L
+        val peakWindowMs = 500L
+        val started = SystemClock.elapsedRealtime()
+        val source = body.source()
+        source.timeout().deadline(windowMs, TimeUnit.MILLISECONDS)
+        val stream = source.inputStream()
+        val buffer = ByteArray(32 * 1024)
+        val samples = ArrayDeque<Pair<Long, Long>>()
         var bytes = 0L
+        var sustainedBytes = 0L
         var windowBytes = 0L
-        var windowStart = started
-        var peak = 0.0
-        connection.inputStream.use { stream ->
-            val buffer = ByteArray(32 * 1024)
-            while (SystemClock.elapsedRealtime() - started < timeout) {
+        var peakBytes = 0L
+        try {
+            while (SystemClock.elapsedRealtime() - started < windowMs) {
                 currentCoroutineContext().ensureActive()
                 val count = stream.read(buffer)
-                if (count < 0) break
+                val elapsed = SystemClock.elapsedRealtime() - started
+                if (count < 0 || elapsed >= windowMs) break
                 bytes += count
-                windowBytes += count
-                val now = SystemClock.elapsedRealtime()
-                if (now - windowStart >= 1000) {
-                    peak = maxOf(peak, rate(windowBytes, now - windowStart))
-                    windowStart = now
-                    windowBytes = 0
+                if (elapsed >= rampMs) sustainedBytes += count
+                while (samples.isNotEmpty() && elapsed - samples.first().first >= peakWindowMs) {
+                    windowBytes -= samples.removeFirst().second
                 }
+                val previous = if (samples.lastOrNull()?.first == elapsed) samples.removeLast().second else 0L
+                samples.addLast(elapsed to previous + count)
+                windowBytes += count
+                peakBytes = maxOf(peakBytes, windowBytes)
             }
+        } catch (error: InterruptedIOException) {
+            if (bytes == 0L || SystemClock.elapsedRealtime() - started < windowMs) throw error
         }
+        currentCoroutineContext().ensureActive()
         check(bytes > 0) { "No bytes received" }
-        val average = rate(bytes, SystemClock.elapsedRealtime() - started)
-        return JSONObject().put("bytesDownloaded", bytes).put("bytesPerSecond", average)
-            .put("peakBytesPerSecond", maxOf(average, peak))
+        val elapsed = minOf(windowMs, SystemClock.elapsedRealtime() - started)
+        val throughput = if (elapsed > 2_000) rate(sustainedBytes, elapsed - rampMs) else rate(bytes, elapsed)
+        return JSONObject().put("bytesDownloaded", bytes).put("bytesPerSecond", throughput)
+            .put("peakBytesPerSecond", rate(peakBytes, minOf(elapsed, peakWindowMs)))
     }
 
     private fun rate(bytes: Long, duration: Long) = bytes * 1000.0 / duration.coerceAtLeast(1)

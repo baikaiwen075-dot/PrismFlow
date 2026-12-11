@@ -1,0 +1,145 @@
+.settings-row-list {
+  display: grid;
+  gap: 4px;
+}
+
+.settings-row,
+.test-url-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  min-height: 44px;
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: 10px;
+  text-align: start;
+  background: var(--surface-subtle);
+  transition: background-color 180ms var(--ease-hover);
+}
+
+.settings-row:hover:not(:disabled),
+.test-url-option:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.settings-row > span,
+.test-url-option > span {
+  display: grid;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.settings-row strong,
+.test-url-option strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.settings-row small,
+.test-url-option small {
+  color: var(--ink-secondary);
+  font-size: 12px;
+}
+
+.settings-row > svg,
+.test-url-option > svg {
+  flex: none;
+  color: var(--ink-muted);
+}
+
+.form-grid.test-number-fields {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-top: 12px;
+}
+
+.test-url-list {
+  display: grid;
+  gap: 5px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.test-url-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.test-url-item > .icon-button { flex: none; }
+
+.test-url-option[aria-pressed="true"],
+.test-url-option[aria-pressed="true"]:hover:not(:disabled) {
+  background: var(--accent-soft);
+}
+
+.test-url-option[aria-pressed="true"] strong,
+.test-url-option[aria-pressed="true"] > svg {
+  color: var(--accent);
+}
+
+.test-url-add {
+  display: grid;
+  align-items: end;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.test-url-add > p { grid-column: 1 / -1; }
+
+.webdav-fields {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
+.webdav-status {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-top: 14px;
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+
+.webdav-status strong { color: var(--ink-primary); }
+
+.webdav-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.webdav-feedback {
+  color: var(--positive-text);
+  margin-top: 10px;
+}
+
+.backup-preview {
+  display: grid;
+  gap: 4px;
+  margin-block: 12px;
+}
+
+.backup-preview > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+}
+
+.backup-preview dd { margin: 0; }
+
+@media (max-width: 420px) {
+  .test-url-add { grid-template-columns: minmax(0, 1fr); }
+}

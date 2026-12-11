@@ -92,7 +92,7 @@ internal object LibboxAdapter {
     }
 
     private class Platform(private val context: Context, private val vpn: ProxyVpnService?) : Closeable {
-        private val connectivity = context.getSystemService(ConnectivityManager::class.java)
+        private val connectivity = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
         private var monitor: ConnectivityManager.NetworkCallback? = null
 
         val binding = binding("PlatformInterface") { method, args ->

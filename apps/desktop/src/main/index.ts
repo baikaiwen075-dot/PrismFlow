@@ -1,6 +1,6 @@
-import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, screen, shell } from 'electron';
+import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeTheme, screen, shell } from 'electron';
 import { randomUUID } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -17,10 +17,11 @@ import {
   acquireInstanceLock, buildRelaunchAsAdminCommand, hasElevatedTakeoverFlag, shouldYieldToElevatedInstance,
 } from './services/elevation';
 import { createProbeRunner } from './services/probeRunner';
-import { StateStore } from './services/stateStore';
+import { isMissing, StateStore } from './services/stateStore';
 import { fetchSubscription } from './services/subscriptionFetcher';
 import { resolveIconPath, resolveTrayColorState, setWindowStatusIcon, TrayManager } from './services/trayManager';
 import { checkAppUpdate } from './services/updateChecker';
+import { downloadWebDav, testWebDav, uploadWebDav } from './services/webdavSync';
 import { runPowerShell, WindowsSystemProxy } from './services/windowsSystemProxy';
 
 app.setName('PrismFlow');
@@ -65,6 +66,7 @@ async function runDesktop(
   await app.whenReady();
 
   const runtime = join(userData, 'runtime');
+  const ruleSetCache = join(runtime, 'cache.db');
   const executable = join(userData, 'bin', 'sing-box.exe');
   const store = new StateStore(userData);
   await mkdir(runtime, { recursive: true });
@@ -73,8 +75,10 @@ async function runDesktop(
   const platform: NativePlatform = windows ? 'windows' : process.platform === 'darwin' ? 'macos' : 'linux';
   let tray: TrayManager | undefined;
   let saved = await store.load();
+  applyNativeTheme(saved.settings.theme);
   let activeSystemProxy: SystemProxyMode = saved.settings.systemProxyMode;
   let activeTun = saved.settings.tunEnabled;
+  let activeCore: { nodeId: string; config: string; settings: AppSettings } | undefined;
   let telemetry: AbortController | undefined;
   let clash: ClashApiClient | undefined;
   let exiting = false;
@@ -95,6 +99,7 @@ async function runDesktop(
   const report = (error: unknown) => log({ level: 'error', message: (error as Error).message, timestamp: Date.now() });
 
   const core = new CoreProcessManager(executable, runtime, log, (status) => {
+    activeCore = undefined;
     stopTelemetry();
     refreshTray();
     report(new Error(status.error));
@@ -129,7 +134,7 @@ async function runDesktop(
     const status = core.getCoreStatus();
     const colorState = resolveTrayColorState(status.running, activeSystemProxy, activeTun);
     if (windows && window && !window.isDestroyed()) {
-      setWindowStatusIcon(window, colorState, saved.settings.language);
+      setWindowStatusIcon(window, colorState);
     }
     tray?.update(
       status,
@@ -181,6 +186,7 @@ async function runDesktop(
         void clash.streamTraffic((tick) => send('traffic', tick), telemetry.signal);
         void clash.streamLogs(log, telemetry.signal);
       }
+      activeCore = { nodeId, config, settings };
     } catch (error) {
       await stop();
       throw error;
@@ -190,6 +196,7 @@ async function runDesktop(
   }
 
   async function stop(): Promise<void> {
+    activeCore = undefined;
     stopTelemetry();
     try {
       if (windows) await systemProxy.restore();
@@ -202,9 +209,26 @@ async function runDesktop(
   async function save(state: PersistedState): Promise<void> {
     await store.save(state);
     saved = state;
+    applyNativeTheme(saved.settings.theme);
     activeSystemProxy = state.settings.systemProxyMode;
     activeTun = state.settings.tunEnabled;
     refreshTray();
+  }
+
+  function applyNativeTheme(theme: AppSettings['theme']): void {
+    nativeTheme.themeSource = theme === 'light' || theme === 'dark' ? theme : 'system';
+  }
+
+  async function refreshRuleSetCache(): Promise<void> {
+    const current = activeCore;
+    try {
+      if (current) await stop();
+      await rm(ruleSetCache, { force: true });
+    } finally {
+      if (current) {
+        await start(current.nodeId, current.config, { ...current.settings, systemProxyMode: activeSystemProxy }, false);
+      }
+    }
   }
 
   async function configureFromTray(node: ProxyNode, settings: AppSettings): Promise<void> {
@@ -274,6 +298,20 @@ async function runDesktop(
     restartProxy: (...args) => queue(() => start(...args, true)),
     loadState: async () => saved,
     saveState: (state) => queue(() => save(state)),
+    webdavTest: testWebDav,
+    webdavUpload: uploadWebDav,
+    webdavDownload: downloadWebDav,
+    getRuleSetCacheInfo: async () => {
+      try {
+        const info = await stat(ruleSetCache);
+        return { exists: true, sizeBytes: info.size, updatedAt: info.mtimeMs };
+      } catch (error) {
+        if (!isMissing(error)) throw error;
+        return { exists: false, sizeBytes: 0, updatedAt: null };
+      }
+    },
+    refreshRuleSetCache: () => queue(refreshRuleSetCache),
+    syncNativeTheme: async (theme) => applyNativeTheme(theme),
     fetchSubscription,
     cancelTests: () => probes.cancelTests(),
     setSystemProxy: (...args) => queue(() => applySystemProxy(...args)),

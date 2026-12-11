@@ -49,13 +49,7 @@ function prismSample(x, y) {
   return outer && !inner ? 2 : 1;
 }
 
-function badgeSample(x, y) {
-  const distance = (x - 16) ** 2 + (y - 16) ** 2;
-  if (distance > 14 ** 2) return 0;
-  return distance > 10 ** 2 ? 2 : 1;
-}
-
-function renderIcon(size, background, sample = prismSample) {
+function renderIcon(size, background) {
   const stride = size * 4 + 1;
   const pixels = Buffer.alloc(size * stride);
   const samples = 4;
@@ -67,7 +61,7 @@ function renderIcon(size, background, sample = prismSample) {
         for (let sx = 0; sx < samples; sx++) {
           const px = (x + (sx + 0.5) / samples) * 32 / size;
           const py = (y + (sy + 0.5) / samples) * 32 / size;
-          const color = sample(px, py);
+          const color = prismSample(px, py);
           if (color > 0) covered++;
           if (color === 2) white++;
         }
@@ -119,8 +113,5 @@ await mkdir(icons, { recursive: true });
 await Promise.all(Object.entries(colors).flatMap(([state, color]) => [
   writeFile(new URL(`${state}.ico`, icons), renderIco(color)),
   writeFile(new URL(`icon-${state}.png`, dist), renderIcon(64, color)),
-  ...(state === 'idle' ? [] : [
-    writeFile(new URL(`badge-${state}.png`, dist), renderIcon(16, color, badgeSample)),
-  ]),
 ]));
 await copyFile(new URL('idle.ico', icons), new URL('icon.ico', dist));

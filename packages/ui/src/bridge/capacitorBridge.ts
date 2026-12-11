@@ -2,7 +2,7 @@ import { buildProbeBatchConfig, isValidGithubRepo, isValidHttpsUrl, normalizePer
   type PrismBridge, type ProxyNode, type TestBatchProgress, type NodeTestResult } from '@prismflow/core'
 
 interface ListenerHandle { remove(): Promise<void> }
-type NativeMethod = Exclude<keyof PrismBridge, 'onTraffic' | 'onLog'>
+type NativeMethod = Exclude<keyof PrismBridge, 'onTraffic' | 'onLog' | 'onUpdateProgress'>
 type NativePlugin = Record<NativeMethod, (options?: object) => Promise<unknown>> & {
   addListener(event: string, listener: (value: never) => void): ListenerHandle | Promise<ListenerHandle>
 }
@@ -82,6 +82,8 @@ export function createCapacitorBridge(plugin: NativePlugin): PrismBridge {
       const { currentVersion, release } = await invoke<{ currentVersion: string; release: unknown }>('checkAppUpdate', { repo })
       return parseGithubRelease(release, currentVersion, repo)
     },
+    installAppUpdate: (repo) => invoke('installAppUpdate', repo ? { repo } : {}),
+    onUpdateProgress: (listener) => subscribe('updateProgress', listener),
     openExternalUrl: async (url) => {
       if (!isValidHttpsUrl(url)) throw new Error('Expected an HTTPS URL')
       await invoke('openExternalUrl', { url: new URL(url).href })

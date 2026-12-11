@@ -1,4 +1,4 @@
-import type { AppSettings, UpdateCheckResult } from '../types.js';
+import type { AppSettings, ReleaseAssetInfo, UpdateCheckResult } from '../types.js';
 
 const versionPattern = /^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const numeric = /^[0-9]+$/;
@@ -109,4 +109,31 @@ export function parseGithubRelease(json: unknown, currentVersion: string, repo: 
       return [{ name: asset.name, size: asset.size, downloadUrl: asset.browser_download_url }];
     }),
   };
+}
+
+export function selectAppUpdateAsset(
+  assets: readonly ReleaseAssetInfo[],
+  options: { platform: 'windows' | 'android'; arch?: string; installMode?: 'nsis' | 'portable' },
+): ReleaseAssetInfo | undefined {
+  if (options.platform === 'android') {
+    const apks = assets.filter(({ name }) => name.toLowerCase().endsWith('.apk'));
+    return apks.find(({ name }) => !name.toLowerCase().includes('debug')) ?? apks[0];
+  }
+  const arch = (options.arch || 'x64').toLowerCase();
+  const ext = options.installMode === 'portable' ? '.zip' : '.exe';
+  const candidates = assets.filter(({ name }) => name.toLowerCase().endsWith(ext));
+  return candidates.find(({ name }) => name.toLowerCase().includes(`-${arch}${ext}`))
+    ?? candidates.find(({ name }) => name.toLowerCase().includes(arch))
+    ?? candidates[0];
+}
+
+export function parseSha256Sums(content: string): Map<string, string> {
+  const sums = new Map<string, string>();
+  for (const line of content.split(/\r?\n/)) {
+    const match = /^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$/.exec(line);
+    if (!match) continue;
+    const filename = match[2].replace(/^\.\//, '').replace(/^.*[\\/]/, '');
+    if (filename) sums.set(filename, match[1].toLowerCase());
+  }
+  return sums;
 }

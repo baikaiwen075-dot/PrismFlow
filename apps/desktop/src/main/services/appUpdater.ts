@@ -1,0 +1,216 @@
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createReadStream, createWriteStream, existsSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import {
+  DEFAULT_UPDATE_REPO, parseSha256Sums, selectAppUpdateAsset,
+  type AppUpdateInstallResult, type UpdateProgressEvent,
+} from '@prismflow/core';
+import { desktopFetch, type DesktopFetch } from './networkClient';
+import { checkAppUpdate } from './updateChecker';
+
+export type WindowsInstallMode = 'nsis' | 'portable';
+
+export function detectWindowsInstallMode(execPath: string): WindowsInstallMode {
+  const dir = dirname(execPath);
+  return existsSync(join(dir, 'Uninstall PrismFlow.exe')) ? 'nsis' : 'portable';
+}
+
+export async function sha256File(filePath: string): Promise<string> {
+  const hash = createHash('sha256');
+  await pipeline(createReadStream(filePath), hash);
+  return hash.digest('hex');
+}
+
+function psBase64(value: string): string {
+  return `[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(value, 'utf8').toString('base64')}'))`;
+}
+
+export function buildWindowsUpdateScript(options: {
+  mode: WindowsInstallMode;
+  pid: number;
+  artifactPath: string;
+  execPath: string;
+  workDir: string;
+}): string {
+  const appDir = dirname(options.execPath);
+  const common = [
+    '$ErrorActionPreference = "Stop"',
+    `$pidToWait = ${Math.max(1, Math.floor(options.pid))}`,
+    `$artifact = ${psBase64(options.artifactPath)}`,
+    `$execPath = ${psBase64(options.execPath)}`,
+    `$appDir = ${psBase64(appDir)}`,
+    `$workDir = ${psBase64(options.workDir)}`,
+    'for ($i = 0; $i -lt 100; $i++) {',
+    '  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }',
+    '  Start-Sleep -Milliseconds 250',
+    '}',
+    'Start-Sleep -Milliseconds 300',
+  ];
+
+  if (options.mode === 'nsis') {
+    return [
+      ...common,
+      'try {',
+      '  $proc = Start-Process -FilePath $artifact -ArgumentList "/S" -Wait -PassThru',
+      '  if ($proc.ExitCode -eq 0 -and (Test-Path -LiteralPath $execPath)) {',
+      '    Start-Process -FilePath $execPath -WorkingDirectory $appDir',
+      '  }',
+      '} finally {',
+      '  Start-Sleep -Seconds 2',
+      '  Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue',
+      '}',
+      '',
+    ].join('\r\n');
+  }
+
+  return [
+    ...common,
+    'try {',
+    '  $extractDir = Join-Path $workDir "extracted"',
+    '  Expand-Archive -LiteralPath $artifact -DestinationPath $extractDir -Force',
+    '  $sourceRoot = $extractDir',
+    '  $exe = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter "PrismFlow.exe" -File | Select-Object -First 1',
+    '  if ($exe) { $sourceRoot = $exe.DirectoryName }',
+    '  Copy-Item -Path (Join-Path $sourceRoot "*") -Destination $appDir -Recurse -Force',
+    '  if (Test-Path -LiteralPath $execPath) {',
+    '    Start-Process -FilePath $execPath -WorkingDirectory $appDir',
+    '  }',
+    '} finally {',
+    '  Start-Sleep -Seconds 2',
+    '  Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue',
+    '}',
+    '',
+  ].join('\r\n');
+}
+
+export async function downloadAndInstallAppUpdate(options: {
+  currentVersion: string;
+  repo?: string;
+  arch: string;
+  execPath: string;
+  isPackaged: boolean;
+  pid?: number;
+  signal?: AbortSignal;
+  fetcher?: DesktopFetch;
+  onProgress?: (event: UpdateProgressEvent) => void;
+  scheduleQuit?: () => void;
+}): Promise<AppUpdateInstallResult> {
+  if (process.platform !== 'win32') {
+    throw new Error('In-app self-update is supported on Windows');
+  }
+  if (!options.isPackaged) {
+    throw new Error('In-app update requires an installed PrismFlow build');
+  }
+
+  const fetcher = options.fetcher ?? desktopFetch;
+  const repo = options.repo?.trim() || DEFAULT_UPDATE_REPO;
+  const emit = (event: Omit<UpdateProgressEvent, 'target'>) => options.onProgress?.({ target: 'app', ...event });
+
+  emit({ stage: 'checking' });
+  const release = await checkAppUpdate(options.currentVersion, repo, options.signal, fetcher);
+  if (!release.hasUpdate) {
+    emit({ stage: 'done', message: release.currentVersion });
+    return { started: false, version: release.currentVersion, action: 'up_to_date' };
+  }
+
+  const mode = detectWindowsInstallMode(options.execPath);
+  const asset = selectAppUpdateAsset(release.assets, { platform: 'windows', arch: options.arch, installMode: mode });
+  if (!asset) {
+    throw new Error(`No Windows ${mode === 'nsis' ? 'installer (.exe)' : 'archive (.zip)'} asset in release v${release.latestVersion}`);
+  }
+
+  const workDir = await mkdtemp(join(tmpdir(), 'prismflow-update-'));
+  let handedOff = false;
+  try {
+    const artifactPath = join(workDir, asset.name);
+    const headers = { 'User-Agent': `PrismFlow/${options.currentVersion}` };
+    const downloadSignal = AbortSignal.any([
+      AbortSignal.timeout(300_000),
+      ...(options.signal ? [options.signal] : []),
+    ]);
+    emit({ stage: 'downloading', receivedBytes: 0, totalBytes: asset.size, bytesPerSecond: 0 });
+    const response = await fetcher(asset.downloadUrl, { headers, signal: downloadSignal, httpsOnly: true });
+    if (!response.ok || !response.body) {
+      await response.body?.cancel();
+      throw new Error(`Update download returned HTTP ${response.status}`);
+    }
+
+    const totalBytes = Number(response.headers.get('content-length') ?? asset.size) || asset.size;
+    let receivedBytes = 0;
+    const startedAt = Date.now();
+    let lastEmit = 0;
+    const meter = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        receivedBytes += chunk.length;
+        const now = Date.now();
+        if (now - lastEmit >= 200 || receivedBytes >= totalBytes) {
+          lastEmit = now;
+          const elapsed = Math.max(0.1, (now - startedAt) / 1000);
+          emit({
+            stage: 'downloading',
+            receivedBytes,
+            totalBytes,
+            bytesPerSecond: Math.round(receivedBytes / elapsed),
+          });
+        }
+        callback(null, chunk);
+      },
+    });
+    await mkdir(workDir, { recursive: true });
+    await pipeline(Readable.from(response.body), meter, createWriteStream(artifactPath), { signal: downloadSignal });
+
+    const checksumAsset = release.assets.find(({ name }) => name === 'SHA256SUMS.txt');
+    if (checksumAsset) {
+      emit({ stage: 'verifying', receivedBytes, totalBytes });
+      const sumResponse = await fetcher(checksumAsset.downloadUrl, {
+        headers,
+        signal: AbortSignal.any([AbortSignal.timeout(30_000), ...(options.signal ? [options.signal] : [])]),
+        httpsOnly: true,
+      });
+      if (!sumResponse.ok) {
+        await sumResponse.body?.cancel();
+        throw new Error(`Could not fetch SHA256SUMS.txt (HTTP ${sumResponse.status})`);
+      }
+      const expected = parseSha256Sums(await sumResponse.text()).get(asset.name);
+      if (expected) {
+        const actual = await sha256File(artifactPath);
+        if (actual !== expected) {
+          throw new Error('Downloaded update failed SHA-256 verification');
+        }
+      }
+    }
+
+    emit({ stage: 'installing', receivedBytes, totalBytes });
+    const scriptPath = join(workDir, 'apply-update.ps1');
+    const script = buildWindowsUpdateScript({
+      mode,
+      pid: options.pid ?? process.pid,
+      artifactPath,
+      execPath: options.execPath,
+      workDir,
+    });
+    await writeFile(scriptPath, script, 'utf8');
+
+    const child = spawn('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', scriptPath,
+    ], { detached: true, stdio: 'ignore', windowsHide: true });
+    child.unref();
+    handedOff = true;
+
+    emit({ stage: 'restarting', receivedBytes, totalBytes, message: release.latestVersion });
+    options.scheduleQuit?.();
+    return { started: true, version: release.latestVersion, action: 'restarting' };
+  } catch (error) {
+    emit({ stage: 'error', message: error instanceof Error ? error.message : String(error) });
+    throw error;
+  } finally {
+    if (!handedOff) {
+      await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+}

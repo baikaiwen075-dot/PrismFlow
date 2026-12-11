@@ -186,6 +186,21 @@ class ProxyBridgePlugin : Plugin() {
         }
     }
 
+    @PluginMethod fun installAppUpdate(call: PluginCall) = io(call) {
+        val repo = call.getString("repo")?.trim().takeUnless { it.isNullOrEmpty() } ?: "baikaiwen075-dot/PrismFlow"
+        val version = appVersion()
+        AppUpdater.installFromGithub(context, version, repo, localProxy()) { stage, received, total, bps, message ->
+            val payload = JSObject()
+                .put("target", "app")
+                .put("stage", stage)
+                .put("receivedBytes", received)
+                .put("totalBytes", total)
+                .put("bytesPerSecond", bps)
+            if (!message.isNullOrBlank()) payload.put("message", message)
+            notifyListeners("updateProgress", payload)
+        }
+    }
+
     @PluginMethod fun openExternalUrl(call: PluginCall) = run(call) {
         val value = checkNotNull(call.getString("url"))
         val url = URI(value)

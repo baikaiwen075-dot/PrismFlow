@@ -1,10 +1,11 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { ChevronDown, Download, ExternalLink, Search } from 'lucide-react'
-import { DEFAULT_UPDATE_REPO, isValidGithubRepo, type AppSettings, type InstalledAppInfo, type UpdateCheckResult } from '@prismflow/core'
+import { ChevronDown, Search } from 'lucide-react'
+import { DEFAULT_UPDATE_REPO, isValidGithubRepo, type AppSettings, type InstalledAppInfo } from '@prismflow/core'
 import { validMirrorPrefix, validSettings, validUrlTestInterval } from '../backup'
 import { BackupCard } from '../components/BackupCard'
 import { SettingsRow } from '../components/SettingsRow'
 import { TestUrlPickerModal, type TestUrlKind } from '../components/TestUrlPickerModal'
+import { UpdateCenterCard } from '../components/UpdateCenterCard'
 import { Button, Empty, Field, PageTitle, Panel, Switch } from '../components/ui'
 import type { Message } from '../i18n'
 import { UiError, usePrism } from '../usePrism'
@@ -14,61 +15,6 @@ const testPanels = [
   { kind: 'delay', title: 'delayTestSettings', urlLabel: 'delayUrlLabel', url: 'delayTestUrl', timeout: 'delayTestTimeoutMs', concurrency: 'delayTestConcurrency' },
   { kind: 'speed', title: 'speedTestSettings', urlLabel: 'speedUrlLabel', url: 'speedTestUrl', timeout: 'speedTestTimeoutMs', concurrency: 'speedTestConcurrency' },
 ] as const
-const versionLabel = (version: string) => 'v' + version.replace(/^v/, '')
-
-function UpdateCard({ repo }: { repo: string }) {
-  const { bridge, state, t } = usePrism()
-  const [appVersion, setAppVersion] = useState<string>()
-  const [checking, setChecking] = useState(false)
-  const [feedback, setFeedback] = useState<{ repo: string; result?: UpdateCheckResult; error?: Message }>()
-  const slug = repo.trim()
-  const result = feedback?.repo === slug ? feedback.result : undefined
-  const error = feedback?.repo === slug ? feedback.error : undefined
-  const published = result?.publishedAt ? new Date(result.publishedAt) : undefined
-
-  useEffect(() => {
-    let mounted = true
-    void bridge.getAppVersion().then((version) => { if (mounted) setAppVersion(version) }, () => {
-      if (mounted) setAppVersion('')
-    })
-    return () => { mounted = false }
-  }, [bridge])
-
-  async function check() {
-    if (!isValidGithubRepo(slug)) {
-      setFeedback({ repo: slug, error: slug ? 'invalidUpdateRepo' : 'missingUpdateRepo' })
-      return
-    }
-    setChecking(true)
-    setFeedback(undefined)
-    try { setFeedback({ repo: slug, result: await bridge.checkAppUpdate(slug) }) }
-    catch { setFeedback({ repo: slug, error: 'updateCheckFailed' }) }
-    finally { setChecking(false) }
-  }
-
-  async function openRelease(result: UpdateCheckResult) {
-    try { await bridge.openExternalUrl(result.releaseUrl) }
-    catch { setFeedback({ repo: slug, result, error: 'openReleaseFailed' }) }
-  }
-
-  return <Panel title={t('versionUpdates')} className="update-card">
-    <div className="panel-heading"><span className="muted">{t('currentVersion')}</span>
-      <strong>{appVersion ? versionLabel(appVersion) : t(appVersion === undefined ? 'loading' : 'versionUnavailable')}</strong></div>
-    <div role="status" className="toolbar update-status">
-      <Button disabled={checking} onClick={() => void check()}>{t(checking ? 'checkingUpdate' : 'checkUpdate')}</Button>
-      {result && !result.hasUpdate && <span className="pill good">{t('upToDate')} ({versionLabel(result.currentVersion)})</span>}
-    </div>
-    {result?.hasUpdate && <div className="update-available">
-      <strong role="status">{t('updateAvailable')} {versionLabel(result.latestVersion)}</strong>
-      {published && Number.isFinite(published.getTime()) && <time className="muted" dateTime={published.toISOString()}>
-        {published.toLocaleDateString(state.settings.language)}
-      </time>}
-      {result.releaseNotes.trim() && <div className="update-notes" tabIndex={0} role="region" aria-label={t('releaseNotes')}>{result.releaseNotes}</div>}
-      <Button onClick={() => void openRelease(result)}><ExternalLink size={16} />{t('downloadRelease')}</Button>
-    </div>}
-    {error && <p className="danger-text" role="alert">{t(error)}</p>}
-  </Panel>
-}
 
 export function SettingsView() {
   const { state, t, platform, bridge, busy, run, changeSettings, setNotice, report } = usePrism()
@@ -130,14 +76,6 @@ export function SettingsView() {
     }
   }
 
-  async function updateCore() {
-    await run(async () => {
-      await bridge.downloadCore()
-      setCoreVersion(await bridge.getCoreVersion())
-      setNotice({ key: 'saved' })
-    })
-  }
-
   const matchingApps = apps?.filter((app) => (app.label + ' ' + app.packageName).toLowerCase().includes(appSearch.trim().toLowerCase()))
   const appSettings = settings.perAppProxy
 
@@ -177,7 +115,11 @@ export function SettingsView() {
             {numeric(concurrency, settings[concurrency], undefined, 'testConcurrency')}
           </div>
         </Panel>)}
-        <UpdateCard repo={settings.updateRepo?.trim() || DEFAULT_UPDATE_REPO} />
+        <UpdateCenterCard
+          repo={settings.updateRepo?.trim() || DEFAULT_UPDATE_REPO}
+          coreVersion={coreVersion}
+          onCoreUpdated={setCoreVersion}
+        />
         {windows && <Panel title={t('windows')}>
           <div className="form-grid">
             {select('systemProxyMode', [['clear', 'proxyClear'], ['set', 'proxySet'], ['keep', 'proxyKeep']])}
@@ -242,11 +184,6 @@ export function SettingsView() {
         <Button className="primary" type="submit" disabled={!Object.keys(patch).length || busy}>{t('save')}</Button></div>
     </form>
     <div className="settings-grid settings-utilities">
-      {windows && <Panel title={t('core')}>
-        <div className="panel-heading"><span className="muted">{t('version')}</span><strong>{coreVersion === null ? t('noCore') : coreVersion ?? '—'}</strong></div>
-        {platformProblem && <p role="alert" className="danger-text">{t('failed')}</p>}
-        <Button onClick={() => void updateCore()} disabled={busy}><Download size={16} />{t('updateCore')}</Button>
-      </Panel>}
       <BackupCard onApplied={() => setPatch({})} />
     </div>
     {urlPicker && <TestUrlPickerModal kind={urlPicker} onClose={() => setUrlPicker(undefined)} />}

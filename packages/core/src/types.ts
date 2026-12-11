@@ -288,6 +288,27 @@ export interface UpdateCheckResult {
   assets: ReleaseAssetInfo[];
 }
 
+export interface CoreUpdateCheckResult {
+  currentVersion: string | null;
+  latestVersion: string;
+  hasUpdate: boolean;
+}
+
+export interface AppUpdateInstallResult {
+  started: boolean;
+  version?: string;
+  action: 'restarting' | 'installer_opened' | 'permission_required' | 'up_to_date';
+}
+
+export interface UpdateProgressEvent {
+  target: 'app' | 'core' | 'rulesets';
+  stage: 'checking' | 'downloading' | 'verifying' | 'installing' | 'restarting' | 'done' | 'error';
+  receivedBytes?: number;
+  totalBytes?: number;
+  bytesPerSecond?: number;
+  message?: string;
+}
+
 export interface PrismBridge {
   getPlatformInfo(): Promise<PlatformInfo>;
   getCoreStatus(): Promise<CoreStatus>;
@@ -323,6 +344,9 @@ export interface PrismBridge {
   getCoreVersion(): Promise<string | null>;
   getAppVersion(): Promise<string>;
   checkAppUpdate(repo: string): Promise<UpdateCheckResult>;
+  checkCoreUpdate?(): Promise<CoreUpdateCheckResult>;
+  installAppUpdate?(repo?: string): Promise<AppUpdateInstallResult>;
+  onUpdateProgress?(listener: (event: UpdateProgressEvent) => void): () => void;
   openExternalUrl(url: string): Promise<void>;
   getInstalledApps(): Promise<InstalledAppInfo[]>;
   setPerAppProxy(config: PerAppProxyConfig): Promise<void>;

@@ -10,8 +10,9 @@ import {
   type ProxyNode, type SystemProxyMode, type TestBatchProgress,
 } from '@prismflow/core';
 import { batchChannel, channel } from '../ipc';
+import { downloadAndInstallAppUpdate } from './services/appUpdater';
 import { ClashApiClient } from './services/clashApi';
-import { downloadCore } from './services/coreDownloader';
+import { checkCoreUpdate, downloadCore } from './services/coreDownloader';
 import { CoreProcessManager, probeSchema, type LogListener } from './services/coreProcess';
 import {
   acquireInstanceLock, buildRelaunchAsAdminCommand, hasElevatedTakeoverFlag, shouldYieldToElevatedInstance,
@@ -288,13 +289,25 @@ async function runDesktop(
     return sources.filter(({ thumbnail }) => !thumbnail.isEmpty()).map(({ thumbnail }) => thumbnail.toDataURL());
   }
 
-  type IpcMethods = Omit<PrismBridge, 'onLog' | 'onTraffic' | 'testTcping' | 'testRealDelay' | 'testDownloadSpeed'>;
+  type IpcMethods = Omit<PrismBridge, 'onLog' | 'onTraffic' | 'onUpdateProgress' | 'testTcping' | 'testRealDelay' | 'testDownloadSpeed'>;
   const methods: IpcMethods = {
     getPlatformInfo: async () => ({ platform, arch: process.arch }),
     getCoreStatus: async () => core.getCoreStatus(),
     getCoreVersion: () => core.getCoreVersion(),
     getAppVersion: async () => app.getVersion(),
     checkAppUpdate: (repo) => checkAppUpdate(app.getVersion(), repo, shutdown.signal, fetchNetwork),
+    checkCoreUpdate: async () => checkCoreUpdate(await core.getCoreVersion(), shutdown.signal, fetchNetwork),
+    installAppUpdate: (repo) => downloadAndInstallAppUpdate({
+      currentVersion: app.getVersion(),
+      repo: repo?.trim() || saved.settings.updateRepo,
+      arch: process.arch,
+      execPath: process.execPath,
+      isPackaged: app.isPackaged,
+      signal: shutdown.signal,
+      fetcher: fetchNetwork,
+      onProgress: (event) => send('updateProgress', event),
+      scheduleQuit: () => { setTimeout(() => app.quit(), 350); },
+    }),
     openExternalUrl: async (url) => {
       if (!isValidHttpsUrl(url)) throw new Error('Expected an HTTPS URL');
       await shell.openExternal(new URL(url).href);
@@ -340,17 +353,53 @@ async function runDesktop(
       },
     } : {}),
     downloadCore: (version) => queue(async () => {
-      if (core.getCoreStatus().running) throw new Error('Disconnect before updating sing-box');
+      const previous = activeCore;
+      let stoppedForSwap = false;
       downloading = true;
+      send('updateProgress', { target: 'core', stage: 'checking' });
       try {
         await probes.cancelTests();
-        let last = -Infinity;
-        await downloadCore(executable, version, (received, total) => {
-          if (Date.now() - last < 1000 && received !== total) return;
-          last = Date.now();
-          log({ level: 'info', message: `Core download: ${received}${total ? ` / ${total}` : ''} bytes`, timestamp: last });
-        }, shutdown.signal, fetchNetwork);
-        await core.getCoreVersion();
+        let lastLog = -Infinity;
+        let lastUi = -Infinity;
+        await downloadCore(executable, version, (received, total, bytesPerSecond) => {
+          const now = Date.now();
+          if (now - lastUi >= 200 || (total > 0 && received >= total)) {
+            lastUi = now;
+            send('updateProgress', {
+              target: 'core',
+              stage: 'downloading',
+              receivedBytes: received,
+              totalBytes: total,
+              bytesPerSecond,
+            });
+          }
+          if (now - lastLog < 1000 && received !== total) return;
+          lastLog = now;
+          log({ level: 'info', message: `Core download: ${received}${total ? ` / ${total}` : ''} bytes`, timestamp: now });
+        }, shutdown.signal, fetchNetwork, async () => {
+          send('updateProgress', { target: 'core', stage: 'installing' });
+          if (previous) {
+            stoppedForSwap = true;
+            await stop();
+          }
+        });
+        const nextVersion = await core.getCoreVersion();
+        if (previous) {
+          send('updateProgress', { target: 'core', stage: 'restarting', message: nextVersion ?? undefined });
+          const node = saved.nodes.find(({ id }) => id === previous.nodeId);
+          if (node) {
+            await configureFromTray(node, { ...previous.settings, systemProxyMode: activeSystemProxy });
+          } else {
+            await start(previous.nodeId, previous.config, { ...previous.settings, systemProxyMode: activeSystemProxy }, false);
+          }
+        }
+        send('updateProgress', { target: 'core', stage: 'done', message: nextVersion ?? undefined });
+      } catch (error) {
+        send('updateProgress', { target: 'core', stage: 'error', message: error instanceof Error ? error.message : String(error) });
+        if (stoppedForSwap && previous && !core.getCoreStatus().running) {
+          await start(previous.nodeId, previous.config, { ...previous.settings, systemProxyMode: activeSystemProxy }, false).catch(report);
+        }
+        throw error;
       } finally {
         downloading = false;
       }

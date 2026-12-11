@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readdir, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { compareSemver, type CoreUpdateCheckResult } from '@prismflow/core';
 import { desktopFetch, type DesktopFetch } from './networkClient';
 import { runPowerShell } from './windowsSystemProxy';
 
@@ -19,9 +20,39 @@ export function selectWindowsAsset(assets: Asset[], arch: string): Asset {
   return asset;
 }
 
+export async function checkCoreUpdate(
+  currentVersion: string | null,
+  signal?: AbortSignal,
+  fetcher: DesktopFetch = desktopFetch,
+): Promise<CoreUpdateCheckResult> {
+  const response = await fetcher('https://api.github.com/repos/SagerNet/sing-box/releases/latest', {
+    headers: { 'User-Agent': 'PrismFlow/0.1.5', Accept: 'application/vnd.github+json' },
+    redirect: 'error',
+    signal: AbortSignal.any([AbortSignal.timeout(20_000), ...(signal ? [signal] : [])]),
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(`GitHub Releases returned HTTP ${response.status}`);
+  }
+  const data = await response.json() as { tag_name?: unknown };
+  if (typeof data?.tag_name !== 'string' || !/^v?\d+\.\d+\.\d+/.test(data.tag_name)) {
+    throw new Error('Invalid sing-box release metadata');
+  }
+  const latestVersion = data.tag_name.replace(/^v/, '');
+  let hasUpdate = true;
+  if (currentVersion) {
+    try {
+      hasUpdate = compareSemver(latestVersion, currentVersion.replace(/^v/, '')) > 0;
+    } catch {
+      hasUpdate = latestVersion !== currentVersion.replace(/^v/, '');
+    }
+  }
+  return { currentVersion, latestVersion, hasUpdate };
+}
+
 export async function downloadCore(
-  executable: string, version?: string, onProgress?: (received: number, total: number) => void,
-  signal?: AbortSignal, fetcher: DesktopFetch = desktopFetch,
+  executable: string, version?: string, onProgress?: (received: number, total: number, bytesPerSecond: number) => void,
+  signal?: AbortSignal, fetcher: DesktopFetch = desktopFetch, beforeReplace?: () => Promise<void>,
 ): Promise<void> {
   if (process.platform !== 'win32') throw new Error('Core download is supported on Windows');
   if (version && !/^v?\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version)) throw new Error('Invalid sing-box version');
@@ -54,10 +85,12 @@ export async function downloadCore(
     }
     let received = 0;
     const total = Number(download.headers.get('content-length') ?? 0);
+    const startedAt = Date.now();
     const progress = new Transform({
       transform(chunk: Buffer, _encoding, callback) {
         received += chunk.length;
-        onProgress?.(received, total);
+        const elapsed = Math.max(0.1, (Date.now() - startedAt) / 1000);
+        onProgress?.(received, total, Math.round(received / elapsed));
         callback(null, chunk);
       },
     });
@@ -69,6 +102,7 @@ export async function downloadCore(
     const binary = contents.find((item) => item.isFile() && item.name.toLowerCase() === 'sing-box.exe');
     if (!binary) throw new Error('sing-box.exe is missing from the archive');
     signal?.throwIfAborted();
+    await beforeReplace?.();
     await rename(join(binary.parentPath, binary.name), executable);
   } finally {
     await rm(temporary, { recursive: true, force: true });

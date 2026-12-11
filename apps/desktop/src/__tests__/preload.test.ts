@@ -60,14 +60,23 @@ it('forwards all updater methods to the corresponding IPC channels', async () =>
   electron.invoke.mockReset().mockResolvedValue(undefined);
   const repo = 'example/prismflow-test';
   const url = `https://github.com/${repo}/releases/tag/v0.2.0`;
-  electron.invoke.mockResolvedValueOnce('0.1.0').mockResolvedValueOnce({ releaseUrl: url });
+  electron.invoke.mockResolvedValueOnce('0.1.0')
+    .mockResolvedValueOnce({ releaseUrl: url })
+    .mockResolvedValueOnce({ currentVersion: '1.14.8', latestVersion: '1.14.9', hasUpdate: true })
+    .mockResolvedValueOnce({ started: true, version: '0.2.0', action: 'restarting' });
   await import('../preload/index');
   const [, bridge] = electron.exposeInMainWorld.mock.calls[0];
   await expect(bridge.getAppVersion()).resolves.toBe('0.1.0');
   await expect(bridge.checkAppUpdate(repo)).resolves.toMatchObject({ releaseUrl: url });
+  await expect(bridge.checkCoreUpdate!()).resolves.toMatchObject({ hasUpdate: true });
+  await expect(bridge.installAppUpdate!(repo)).resolves.toMatchObject({ action: 'restarting' });
   await expect(bridge.openExternalUrl(url)).resolves.toBeUndefined();
   expect(electron.invoke.mock.calls).toEqual([
-    [channel('getAppVersion')], [channel('checkAppUpdate'), repo], [channel('openExternalUrl'), url],
+    [channel('getAppVersion')],
+    [channel('checkAppUpdate'), repo],
+    [channel('checkCoreUpdate')],
+    [channel('installAppUpdate'), repo],
+    [channel('openExternalUrl'), url],
   ]);
 });
 

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  applyRuleSetMirror, compareSemver, isValidGithubRepo, isValidHttpsUrl, parseGithubRelease, resolveRuleSetSourceUrl,
+  applyRuleSetMirror, compareSemver, isValidGithubRepo, isValidHttpsUrl, parseGithubRelease, parseSha256Sums,
+  resolveRuleSetSourceUrl, selectAppUpdateAsset,
 } from '../utils/semver.js';
 
 describe('compareSemver', () => {
@@ -101,5 +102,29 @@ describe('parseGithubRelease', () => {
     expect(() => parseGithubRelease(null, '1.2.3', repo)).toThrow('Invalid GitHub release');
     expect(() => parseGithubRelease({ ...release, tag_name: 'latest' }, '1.2.3', repo)).toThrow('Invalid semantic version');
     expect(() => parseGithubRelease(release, '1.2.3', 'example/..')).toThrow('Invalid GitHub repository');
+  });
+});
+
+describe('selectAppUpdateAsset and parseSha256Sums', () => {
+  const assets = [
+    { name: 'PrismFlow-0.1.5-x64.exe', size: 100, downloadUrl: 'https://github.com/a/b/releases/download/v0.1.5/PrismFlow-0.1.5-x64.exe' },
+    { name: 'PrismFlow-0.1.5-x64.zip', size: 100, downloadUrl: 'https://github.com/a/b/releases/download/v0.1.5/PrismFlow-0.1.5-x64.zip' },
+    { name: 'PrismFlow-android.apk', size: 100, downloadUrl: 'https://github.com/a/b/releases/download/v0.1.5/PrismFlow-android.apk' },
+    { name: 'PrismFlow-android-debug.apk', size: 100, downloadUrl: 'https://github.com/a/b/releases/download/v0.1.5/PrismFlow-android-debug.apk' },
+  ];
+
+  it('selects NSIS .exe, portable .zip, and prefers signed Android APK', () => {
+    expect(selectAppUpdateAsset(assets, { platform: 'windows', arch: 'x64', installMode: 'nsis' })?.name).toBe('PrismFlow-0.1.5-x64.exe');
+    expect(selectAppUpdateAsset(assets, { platform: 'windows', arch: 'x64', installMode: 'portable' })?.name).toBe('PrismFlow-0.1.5-x64.zip');
+    expect(selectAppUpdateAsset(assets, { platform: 'android' })?.name).toBe('PrismFlow-android.apk');
+    expect(selectAppUpdateAsset([assets[3]], { platform: 'android' })?.name).toBe('PrismFlow-android-debug.apk');
+  });
+
+  it('parses standard GNU sha256sum files with ./ and * prefixes', () => {
+    const hash = 'A'.repeat(64);
+    const map = parseSha256Sums(`${hash}  ./PrismFlow-0.1.5-x64.exe\n${'b'.repeat(64)} *PrismFlow-android.apk\ninvalid line\n`);
+    expect(map.get('PrismFlow-0.1.5-x64.exe')).toBe('a'.repeat(64));
+    expect(map.get('PrismFlow-android.apk')).toBe('b'.repeat(64));
+    expect(map.size).toBe(2);
   });
 });

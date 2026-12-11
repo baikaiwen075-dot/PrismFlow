@@ -238,6 +238,14 @@ export function createBrowserMockBridge(): PrismBridge {
       if (!response.ok) throw new Error(`GitHub Releases returned HTTP ${response.status}`)
       return parseGithubRelease(await response.json(), appVersion, repo)
     },
+    async checkCoreUpdate() {
+      const currentVersion = status.coreVersion ?? null
+      return { currentVersion, latestVersion: currentVersion || '1.14.8', hasUpdate: false }
+    },
+    async installAppUpdate() {
+      return { started: false, version: appVersion, action: 'up_to_date' }
+    },
+    onUpdateProgress() { return () => {} },
     async openExternalUrl(url) {
       if (!isValidHttpsUrl(url)) throw new Error('Expected an HTTPS URL')
       window.open(url, '_blank', 'noopener,noreferrer')

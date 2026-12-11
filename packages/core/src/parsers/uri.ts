@@ -173,7 +173,8 @@ function parseShareLink(uri: string, scheme: string, payload: string, groupId?: 
       return {
         ...common, protocol: 'hysteria2', password: auth, tls: readTls(query, true),
         obfs: get('obfs'), obfsPassword: get('obfs-password', 'obfsPassword'),
-        upMbps: numberField(get('upmbps', 'upMbps')), downMbps: numberField(get('downmbps', 'downMbps')),
+        upMbps: numberField(get('upmbps', 'upMbps', 'up_mbps', 'up')?.trim().replace(/mbps$/i, '')),
+        downMbps: numberField(get('downmbps', 'downMbps', 'down_mbps', 'down')?.trim().replace(/mbps$/i, '')),
       };
     case 'tuic': {
       const rawCredentials = authority.auth ?? '';
@@ -185,7 +186,7 @@ function parseShareLink(uri: string, scheme: string, payload: string, groupId?: 
         uuid: separateFields ? decodeURIComponent(uuid) : uuid,
         password: separateFields ? decodeURIComponent(password) : password,
         tls: readTls(query, true),
-        congestionControl: get('congestion_control'), udpRelayMode: get('udp_relay_mode'),
+        congestionControl: get('congestion_control', 'cc'), udpRelayMode: get('udp_relay_mode', 'udp-relay-mode'),
         zeroRttHandshake: readFlag(get('zero_rtt_handshake')),
       };
     }

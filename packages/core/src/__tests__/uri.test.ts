@@ -129,6 +129,21 @@ describe('proxy share links', () => {
     expect(parseProxyUri(serializeProxyUri(node))?.transport).toEqual(node.transport);
   });
 
+  it.each([
+    'upmbps=50&downmbps=200',
+    'upMbps=50MbPs&downMbps=200MBPS',
+    'up_mbps=50%20mbps&down_mbps=200',
+    'up=50mbps&down=200mbps',
+  ])('imports Hysteria2 bandwidth options %s', (query) => {
+    expect(parseProxyUri(`hy2://mock-pass@example.com?${query}`))
+      .toMatchObject({ protocol: 'hysteria2', upMbps: 50, downMbps: 200 });
+  });
+
+  it('imports TUIC congestion control and UDP relay aliases', () => {
+    expect(parseProxyUri(`tuic://${uuid}:mock-pass@example.com?cc=reno&udp-relay-mode=quic`))
+      .toMatchObject({ protocol: 'tuic', congestionControl: 'reno', udpRelayMode: 'quic' });
+  });
+
   it.each([['allowInsecure', true], ['skip-cert-verify', '1'], ['skip_cert_verify', true], ['verify_cert', false]])(
     'imports v2rayN TCP HTTP JSON with %s, padding, and whitespace',
     (flag, value) => {

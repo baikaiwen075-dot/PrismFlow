@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeTheme, screen, shell } from 'electron';
+import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeTheme, net, screen, shell } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { mkdir, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -16,6 +16,8 @@ import { CoreProcessManager, probeSchema, type LogListener } from './services/co
 import {
   acquireInstanceLock, buildRelaunchAsAdminCommand, hasElevatedTakeoverFlag, shouldYieldToElevatedInstance,
 } from './services/elevation';
+import { electronFetch } from './services/electronFetch';
+import { createDesktopFetch } from './services/networkClient';
 import { createProbeRunner } from './services/probeRunner';
 import { isMissing, StateStore } from './services/stateStore';
 import { fetchSubscription } from './services/subscriptionFetcher';
@@ -108,6 +110,10 @@ async function runDesktop(
     }).catch(report);
   });
   const probes = createProbeRunner(executable, runtime, async () => probeSchema(await core.getCoreVersion()));
+  const fetchNetwork = createDesktopFetch({
+    getLocalProxyPort: () => core.getCoreStatus().running ? activeCore?.settings.mixedPort : undefined,
+    useElectronNet: typeof net.fetch === 'function' ? electronFetch : undefined,
+  });
   app.on('before-quit', (event) => {
     if (exiting) return;
     event.preventDefault();
@@ -288,7 +294,7 @@ async function runDesktop(
     getCoreStatus: async () => core.getCoreStatus(),
     getCoreVersion: () => core.getCoreVersion(),
     getAppVersion: async () => app.getVersion(),
-    checkAppUpdate: (repo) => checkAppUpdate(app.getVersion(), repo, shutdown.signal),
+    checkAppUpdate: (repo) => checkAppUpdate(app.getVersion(), repo, shutdown.signal, fetchNetwork),
     openExternalUrl: async (url) => {
       if (!isValidHttpsUrl(url)) throw new Error('Expected an HTTPS URL');
       await shell.openExternal(new URL(url).href);
@@ -312,7 +318,7 @@ async function runDesktop(
     },
     refreshRuleSetCache: () => queue(refreshRuleSetCache),
     syncNativeTheme: async (theme) => applyNativeTheme(theme),
-    fetchSubscription,
+    fetchSubscription: (url, userAgent) => fetchSubscription(url, userAgent, undefined, fetchNetwork),
     cancelTests: () => probes.cancelTests(),
     setSystemProxy: (...args) => queue(() => applySystemProxy(...args)),
     checkAdminPrivileges: async () => currentIsAdmin,
@@ -343,7 +349,7 @@ async function runDesktop(
           if (Date.now() - last < 1000 && received !== total) return;
           last = Date.now();
           log({ level: 'info', message: `Core download: ${received}${total ? ` / ${total}` : ''} bytes`, timestamp: last });
-        }, shutdown.signal);
+        }, shutdown.signal, fetchNetwork);
         await core.getCoreVersion();
       } finally {
         downloading = false;

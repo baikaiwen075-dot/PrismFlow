@@ -4,14 +4,22 @@ import { isIP, type Socket } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
 
 type Reply = { response: IncomingMessage; close(): void };
+export const proxyBufferSize = 256 * 1024;
+
+export function isRedirectStatus(status: number): boolean {
+  return [301, 302, 303, 307, 308].includes(status);
+}
 
 function openTunnel(target: URL, port: number, signal: AbortSignal): Promise<Socket> {
   return new Promise((resolve, reject) => {
     const authority = `${target.hostname}:${target.port || 443}`;
+    const options = { highWaterMark: proxyBufferSize };
     const connect = request({
+      ...options,
       hostname: '127.0.0.1', port, path: authority, method: 'CONNECT',
       headers: { Host: authority }, agent: false, signal,
     });
+    connect.on('socket', (socket) => socket.setNoDelay(true));
     connect.once('error', reject);
     connect.once('connect', (response, socket, head) => {
       if (response.statusCode !== 200 || signal.aborted) {
@@ -27,8 +35,22 @@ function openTunnel(target: URL, port: number, signal: AbortSignal): Promise<Soc
 }
 
 export function createProxyClient(port: number) {
-  const http = new HttpAgent({ keepAlive: true });
-  const https = new HttpsAgent({ keepAlive: true });
+  const socketOptions = { highWaterMark: proxyBufferSize };
+  const http = new HttpAgent({ ...socketOptions, keepAlive: true });
+  const https = new HttpsAgent({ ...socketOptions, keepAlive: true });
+  https.createConnection = (options, callback) => {
+    const { tunnelTarget, tunnelSignal } = options as typeof options & {
+      tunnelTarget: URL; tunnelSignal: AbortSignal;
+    };
+    const host = tunnelTarget.hostname.replace(/^\[|\]$/g, '');
+    void openTunnel(tunnelTarget, port, tunnelSignal).then((socket) => {
+      callback?.(null, tlsConnect({ ...socketOptions, socket, host, servername: isIP(host) ? undefined : host }));
+    }, (error: Error) => {
+      // Node's Agent callback only receives a socket on success.
+      if (callback) (callback as (error: Error) => void)(error);
+    });
+    return undefined;
+  };
 
   async function get(url: string, signal: AbortSignal): Promise<Reply> {
     let target = new URL(url);
@@ -39,7 +61,7 @@ export function createProxyClient(port: number) {
       target.hash = '';
       const reply = await requestThroughProxy(target, signal);
       const { statusCode = 0, headers } = reply.response;
-      if ([301, 302, 303, 307, 308].includes(statusCode) && headers.location) {
+      if (isRedirectStatus(statusCode) && headers.location) {
         reply.close();
         target = new URL(headers.location, target);
         continue;
@@ -53,27 +75,19 @@ export function createProxyClient(port: number) {
     throw new Error('Too many redirects during probe');
   }
 
-  function requestThroughProxy(target: URL, signal: AbortSignal): Promise<Reply> {
+  function requestThroughProxy(target: URL, signal: AbortSignal, headers?: Headers): Promise<Reply> {
     const secure = target.protocol === 'https:';
-    if (secure) {
-      const host = target.hostname.replace(/^\[|\]$/g, '');
-      https.createConnection = (_options, callback) => {
-        void openTunnel(target, port, signal).then((socket) => {
-          callback?.(null, tlsConnect({ socket, host, servername: isIP(host) ? undefined : host }));
-        }, (error: Error) => {
-          // Node's Agent callback only receives a socket on success.
-          if (callback) (callback as (error: Error) => void)(error);
-        });
-        return undefined;
-      };
-    }
+    const requestHeaders: Record<string, string> = Object.create(null);
+    headers?.forEach((value, name) => { requestHeaders[name] = value; });
+    requestHeaders.host = target.host;
+    requestHeaders['accept-encoding'] = 'identity';
 
     return new Promise((resolve, reject) => {
-      const options = { signal, headers: { 'Accept-Encoding': 'identity' } };
+      const options = { ...socketOptions, signal, headers: requestHeaders, tunnelTarget: target, tunnelSignal: signal };
       const req = secure
         ? httpsRequest(target, { ...options, agent: https })
-        : request({ ...options, hostname: '127.0.0.1', port, path: target.href, agent: http,
-          headers: { ...options.headers, Host: target.host } });
+        : request({ ...options, hostname: '127.0.0.1', port, path: target.href, agent: http });
+      req.on('socket', (socket) => socket.setNoDelay(true));
       req.once('error', reject);
       req.once('response', (response: IncomingMessage) => {
         response.on('error', () => {});
@@ -83,5 +97,5 @@ export function createProxyClient(port: number) {
     });
   }
 
-  return { get, close() { http.destroy(); https.destroy(); } };
+  return { get, request: requestThroughProxy, close() { http.destroy(); https.destroy(); } };
 }

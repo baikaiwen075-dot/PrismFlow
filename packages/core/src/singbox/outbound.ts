@@ -1,6 +1,6 @@
 import { normalizeEndpoint } from '../parsers/shared.js';
 import { parseProxyUri, serializeProxyUri } from '../parsers/uri.js';
-import type { ProxyNode, TlsSettings, TransportSettings } from '../types.js';
+import type { AppSettings, ProxyNode, TlsSettings, TransportSettings } from '../types.js';
 
 const shadowsocksMethods = new Set([
   'none', 'aes-128-gcm', 'aes-192-gcm', 'aes-256-gcm',
@@ -48,8 +48,10 @@ function defined(fields: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
 }
 
-function hysteriaBandwidth(mbps: number | undefined): number | undefined {
-  return mbps !== undefined && mbps > 0 ? Math.max(1, Math.floor(mbps)) : mbps;
+function hysteriaBandwidth(mbps: number | undefined, defaultMbps: number | undefined): number | undefined {
+  const bandwidth = mbps !== undefined && Number.isFinite(mbps) && mbps > 0 ? mbps : defaultMbps;
+  return bandwidth !== undefined && Number.isFinite(bandwidth) && bandwidth > 0
+    ? Math.max(1, Math.floor(bandwidth)) : undefined;
 }
 
 function buildTls(tls: TlsSettings | undefined): Record<string, unknown> | undefined {
@@ -88,7 +90,7 @@ function buildTransport(transport: TransportSettings | undefined): Record<string
       });
     }
     case 'grpc':
-      return defined({ type, service_name: serviceName ?? path });
+      return defined({ type, service_name: serviceName ?? path, idle_timeout: '15s', ping_timeout: '15s' });
     case 'http':
       return defined({ type, path, host: host?.split(',').map((name) => name.trim()).filter(Boolean), headers });
     case 'httpupgrade':
@@ -101,7 +103,11 @@ function buildTransport(transport: TransportSettings | undefined): Record<string
 }
 
 /** Builds a sing-box 1.11 outbound. Modern WireGuard uses an endpoint instead. */
-export function buildOutboundFromNode(node: ProxyNode, tag = 'proxy'): Record<string, unknown> {
+export function buildOutboundFromNode(
+  node: ProxyNode,
+  tag = 'proxy',
+  defaults?: Pick<AppSettings, 'hysteria2DefaultUpMbps' | 'hysteria2DefaultDownMbps'>,
+): Record<string, unknown> {
   const base = { type: node.protocol, tag, server: node.server, server_port: node.port };
   const tls = buildTls(node.tls);
   const transport = buildTransport(node.transport);
@@ -110,7 +116,7 @@ export function buildOutboundFromNode(node: ProxyNode, tag = 'proxy'): Record<st
       if (node.encryption && node.encryption !== 'none') {
         throw new Error('This VLESS encryption mode is unsupported by sing-box');
       }
-      return defined({ ...base, uuid: node.uuid, flow: node.flow, tls, transport });
+      return defined({ ...base, uuid: node.uuid, flow: node.flow, packet_encoding: 'xudp', tls, transport });
     case 'vmess': {
       const header = node.transportHeaderType?.trim().toLowerCase();
       const headerHttp = (!node.transport || node.transport.type === 'tcp') && header === 'http';
@@ -120,7 +126,7 @@ export function buildOutboundFromNode(node: ProxyNode, tag = 'proxy'): Record<st
       }
       const security = node.security?.trim().toLowerCase() ?? '';
       return defined({
-        ...base, uuid: node.uuid, alter_id: node.alterId ?? 0,
+        ...base, uuid: node.uuid, alter_id: node.alterId ?? 0, packet_encoding: 'xudp',
         security: ['auto', 'none', 'zero', 'aes-128-gcm', 'chacha20-poly1305', 'aes-128-ctr'].includes(security) ? security : 'auto',
         tls, transport: headerHttp ? buildTransport({ ...node.transport, type: 'http' }) : transport,
       });
@@ -137,14 +143,14 @@ export function buildOutboundFromNode(node: ProxyNode, tag = 'proxy'): Record<st
         ...base,
         password: node.password,
         obfs: node.obfs ? defined({ type: node.obfs, password: node.obfsPassword }) : undefined,
-        up_mbps: hysteriaBandwidth(node.upMbps),
-        down_mbps: hysteriaBandwidth(node.downMbps),
+        up_mbps: hysteriaBandwidth(node.upMbps, defaults?.hysteria2DefaultUpMbps),
+        down_mbps: hysteriaBandwidth(node.downMbps, defaults?.hysteria2DefaultDownMbps),
         tls: tls ?? { enabled: true },
       });
     case 'tuic':
       return defined({
         ...base, uuid: node.uuid, password: node.password,
-        congestion_control: node.congestionControl, udp_relay_mode: node.udpRelayMode,
+        congestion_control: node.congestionControl || 'bbr', udp_relay_mode: node.udpRelayMode || 'native',
         zero_rtt_handshake: node.zeroRttHandshake, tls: tls ?? { enabled: true },
       });
     case 'wireguard':

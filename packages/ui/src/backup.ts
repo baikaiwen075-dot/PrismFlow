@@ -42,10 +42,14 @@ export const validUrlTestInterval = (value: string | undefined) =>
   value === undefined || (/^(?:\d+(?:\.\d+)?(?:ms|us|µs|μs|ns|s|m|h))+$/.test(value) && /[1-9]/.test(value))
 
 export function validSettings(settings: AppSettings) {
-  const { mixedPort, clashApiPort, tunMtu, delayTestTimeoutMs, delayTestConcurrency, speedTestTimeoutMs, speedTestConcurrency } = settings
+  const { mixedPort, clashApiPort, tunMtu, androidTunMtu, hysteria2DefaultUpMbps, hysteria2DefaultDownMbps,
+    delayTestTimeoutMs, delayTestConcurrency, speedTestTimeoutMs, speedTestConcurrency } = settings
   const positive = [mixedPort, clashApiPort, tunMtu, delayTestTimeoutMs, delayTestConcurrency, speedTestTimeoutMs, speedTestConcurrency]
+  const validBandwidth = (value: unknown) => numeric(value) && Number.isInteger(value) && value >= 0
   return positive.every((value) => Number.isSafeInteger(value) && value > 0)
     && mixedPort <= 65535 && clashApiPort <= 65535 && mixedPort !== clashApiPort && tunMtu <= 65535
+    && optional(androidTunMtu, (value) => numeric(value) && Number.isInteger(value) && value >= 576 && value <= 65535)
+    && optional(hysteria2DefaultUpMbps, validBandwidth) && optional(hysteria2DefaultDownMbps, validBandwidth)
     && !!settings.dnsRemote.trim() && !!settings.dnsDirect.trim()
     && validHttpUrl(settings.delayTestUrl) && validHttpUrl(settings.speedTestUrl)
     && (settings.updateRepo === undefined || settings.updateRepo === '' || isValidGithubRepo(settings.updateRepo))
@@ -191,6 +195,9 @@ export function exportBackup(state: PersistedState, sanitized: boolean) {
     routingMode: settings.routingMode, bypassLan: settings.bypassLan, bypassChina: settings.bypassChina, blockAds: settings.blockAds,
     blockWebRtcStun: settings.blockWebRtcStun, ruleSetSource: settings.ruleSetSource, ruleSetUpdateInterval: settings.ruleSetUpdateInterval,
     tunEnabled: settings.tunEnabled, tunStack: settings.tunStack, tunMtu: settings.tunMtu, systemProxyMode: settings.systemProxyMode,
+    androidTunMtu: settings.androidTunMtu ?? clean.settings.androidTunMtu,
+    hysteria2DefaultUpMbps: settings.hysteria2DefaultUpMbps ?? clean.settings.hysteria2DefaultUpMbps,
+    hysteria2DefaultDownMbps: settings.hysteria2DefaultDownMbps ?? clean.settings.hysteria2DefaultDownMbps,
     delayTestTimeoutMs: settings.delayTestTimeoutMs, delayTestConcurrency: settings.delayTestConcurrency,
     speedTestTimeoutMs: settings.speedTestTimeoutMs, speedTestConcurrency: settings.speedTestConcurrency,
   }

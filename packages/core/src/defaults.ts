@@ -4,6 +4,7 @@ import { geoRuleSetKey } from './utils/semver.js';
 
 export const MANUAL_GROUP_ID = 'manual';
 export const DEFAULT_UPDATE_REPO = 'baikaiwen075-dot/PrismFlow';
+const LEGACY_SPEED_TEST_URL = 'https://speed.cloudflare.com/__down?bytes=10485760';
 
 export const DELAY_TEST_PRESETS = [
   { name: 'Google', url: 'https://www.gstatic.com/generate_204' },
@@ -42,7 +43,7 @@ export function createDefaultSettings(): AppSettings {
     allowLan: false,
     routingMode: 'rule',
     bypassLan: true,
-    bypassChina: false,
+    bypassChina: true,
     blockAds: false,
     blockWebRtcStun: true,
     ruleSetSource: 'sagernet',
@@ -52,6 +53,9 @@ export function createDefaultSettings(): AppSettings {
     tunEnabled: false,
     tunStack: 'mixed',
     tunMtu: 9000,
+    androidTunMtu: 1500,
+    hysteria2DefaultUpMbps: 100,
+    hysteria2DefaultDownMbps: 100,
     dnsRemote: 'https://1.1.1.1/dns-query',
     dnsDirect: 'https://223.5.5.5/dns-query',
     fakeIpEnabled: false,
@@ -204,12 +208,17 @@ function normalizeProbeUrls(value: unknown): string[] | undefined {
   });
 }
 
+function readIntegerInRange(value: unknown, min: number, max = Infinity): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max ? value : undefined;
+}
+
 export function normalizePersistedState(raw: unknown): PersistedState {
   const initial = createInitialState();
   if (!isRecord(raw) || !Array.isArray(raw.nodes) || !Array.isArray(raw.groups) ||
     !Array.isArray(raw.rules) || !isRecord(raw.settings) ||
     !(raw.activeNodeId === null || typeof raw.activeNodeId === 'string')) return initial;
   const { settings } = raw;
+  const legacySpeedTestUrl = settings.speedTestUrl === LEGACY_SPEED_TEST_URL;
   const { password, lastSyncedAt, ...webdavSync } = isRecord(settings.webdavSync) ? settings.webdavSync : {};
   return {
     ...initial,
@@ -232,6 +241,13 @@ export function normalizePersistedState(raw: unknown): PersistedState {
         ? settings.ruleSetUpdateInterval : '1d',
       customDelayTestUrls: normalizeProbeUrls(settings.customDelayTestUrls),
       customSpeedTestUrls: normalizeProbeUrls(settings.customSpeedTestUrls),
+      androidTunMtu: readIntegerInRange(settings.androidTunMtu, 576, 65535) ?? initial.settings.androidTunMtu,
+      hysteria2DefaultUpMbps: readIntegerInRange(settings.hysteria2DefaultUpMbps, 0) ?? initial.settings.hysteria2DefaultUpMbps,
+      hysteria2DefaultDownMbps: readIntegerInRange(settings.hysteria2DefaultDownMbps, 0) ?? initial.settings.hysteria2DefaultDownMbps,
+      ...(legacySpeedTestUrl && {
+        speedTestUrl: initial.settings.speedTestUrl,
+        ...(settings.speedTestConcurrency === 2 && { speedTestConcurrency: initial.settings.speedTestConcurrency }),
+      }),
       perAppProxy: { ...initial.settings.perAppProxy, ...(isRecord(settings.perAppProxy) ? settings.perAppProxy : {}) },
       webdavSync: {
         ...initial.settings.webdavSync, ...webdavSync,

@@ -38,4 +38,13 @@ export const settingsMessages = {
   webdavNeverSynced: ['尚未同步', 'Never synced'],
   confirmCloudRestore: ['云端备份将替换当前节点、订阅、规则和设置，并保留本次 WebDAV 连接配置。', 'The cloud backup replaces your nodes, subscriptions, rules and settings and preserves this WebDAV connection.'],
   webdavPrivateBackup: ['完整备份包含节点与 WebDAV 凭据，请仅上传到信任的服务器。', 'Full backups include node and WebDAV credentials. Upload only to a server you trust.'],
+  protocolSpeed: ['协议带宽与加速', 'Protocol throughput'],
+  hysteria2DefaultUpMbps: ['Hysteria2 默认上行 (Mbps)', 'Hysteria2 default upload (Mbps)'],
+  hysteria2DefaultDownMbps: ['Hysteria2 默认下行 (Mbps)', 'Hysteria2 default download (Mbps)'],
+  protocolSpeedHint: ['未指定带宽的 Hysteria2 节点自动启用 Brutal 加速（填 0 切回 BBR）；同时自动启用 TUIC BBR 与 VLESS/VMess XUDP。', 'Hysteria2 nodes without explicit bandwidth use Brutal by default (set 0 for BBR). TUIC BBR and VLESS/VMess XUDP are enabled automatically.'],
+  androidTunSettings: ['Android VPN TUN', 'Android VPN TUN'],
+  androidTunMtu: ['Android TUN MTU', 'Android TUN MTU'],
+  androidTunMtuHint: ['5G 移动网络推荐 1500 防分片降速；高吞吐 Wi-Fi 可选 9000。', '1500 is recommended on 5G cellular to avoid fragmentation; 9000 can increase Wi-Fi throughput.'],
+  androidTunActive: ['已启用 · Android VPN', 'Active · Android VPN'],
+  androidTunAuto: ['连接时自动启用', 'Auto-enabled on connect'],
 } as const

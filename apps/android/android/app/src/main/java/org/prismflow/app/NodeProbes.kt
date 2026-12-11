@@ -109,7 +109,7 @@ internal object NodeProbes {
         val source = body.source()
         source.timeout().deadline(windowMs, TimeUnit.MILLISECONDS)
         val stream = source.inputStream()
-        val buffer = ByteArray(32 * 1024)
+        val buffer = ByteArray(64 * 1024)
         val samples = ArrayDeque<Pair<Long, Long>>()
         var bytes = 0L
         var sustainedBytes = 0L

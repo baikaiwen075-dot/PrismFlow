@@ -173,6 +173,9 @@ export interface AppSettings {
   tunEnabled: boolean;
   tunStack: TunStack;
   tunMtu: number;
+  androidTunMtu?: number;
+  hysteria2DefaultUpMbps?: number;
+  hysteria2DefaultDownMbps?: number;
   dnsRemote: string;
   dnsDirect: string;
   fakeIpEnabled: boolean;
@@ -358,6 +361,8 @@ export interface ProbeBatchConfigOptions {
   startPort: number;
   logLevel?: string;
   schema?: SingBoxConfigOptions['schema'];
+  hysteria2DefaultUpMbps?: number;
+  hysteria2DefaultDownMbps?: number;
 }
 
 export interface ProbeBatchConfigResult {
@@ -367,6 +372,10 @@ export interface ProbeBatchConfigResult {
 
 export interface CoreEngineAdapter {
   buildConfig(options: SingBoxConfigOptions): Record<string, unknown>;
-  buildOutbound(node: ProxyNode, tag?: string): Record<string, unknown>;
+  buildOutbound(
+    node: ProxyNode,
+    tag?: string,
+    defaults?: Pick<AppSettings, 'hysteria2DefaultUpMbps' | 'hysteria2DefaultDownMbps'>,
+  ): Record<string, unknown>;
   buildProbeBatchConfig(options: ProbeBatchConfigOptions): ProbeBatchConfigResult;
 }

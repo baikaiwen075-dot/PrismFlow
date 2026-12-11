@@ -169,17 +169,17 @@ export class ProbeRunner {
 
   testRealDelay(nodes: ProxyNode[], settings: AppSettings, progress?: Progress): Promise<NodeTestResult[]> {
     return this.proxyBatch('realDelay', nodes, settings.delayTestUrl, duration(settings.delayTestTimeoutMs),
-      settings.delayTestConcurrency, progress);
+      settings.delayTestConcurrency, settings, progress);
   }
 
   testDownloadSpeed(nodes: ProxyNode[], settings: AppSettings, progress?: Progress): Promise<NodeTestResult[]> {
     return this.proxyBatch('speed', nodes, settings.speedTestUrl, duration(settings.speedTestTimeoutMs),
-      settings.speedTestConcurrency, progress);
+      settings.speedTestConcurrency, settings, progress);
   }
 
   private proxyBatch(
     kind: 'realDelay' | 'speed', nodes: ProxyNode[], url: string, timeoutMs: number, concurrency: number,
-    progress?: Progress,
+    settings: AppSettings, progress?: Progress,
   ): Promise<NodeTestResult[]> {
     return this.run(nodes, kind, progress, async (signal, emit) => {
       const schema = nodes.length ? await this.schema() : undefined;
@@ -190,7 +190,11 @@ export class ProbeRunner {
         try {
           ports = await allocateProbePorts(chunk.length);
           signal.throwIfAborted();
-          const { config } = buildProbeBatchConfig({ nodes: chunk, startPort: 1, schema });
+          const { config } = buildProbeBatchConfig({
+            nodes: chunk, startPort: 1, schema,
+            hysteria2DefaultUpMbps: settings.hysteria2DefaultUpMbps,
+            hysteria2DefaultDownMbps: settings.hysteria2DefaultDownMbps,
+          });
           const inbounds = config.inbounds as Array<Record<string, unknown>>;
           inbounds.forEach((inbound, index) => { inbound.listen_port = ports[index]; });
           core = await this.launch(JSON.stringify(config), ports, signal);

@@ -98,8 +98,8 @@ export function SettingsView() {
     setPatch((current) => ({ ...current, [key]: value }))
   }
 
-  function numeric(key: keyof AppSettings & Message, value: number, max?: number, label: Message = key) {
-    return <Field key={key} label={t(label)}><input type="number" min={1} max={max} required
+  function numeric(key: keyof AppSettings & Message, value: number, max?: number, label: Message = key, min = 1) {
+    return <Field key={key} label={t(label)}><input type="number" min={min} max={max} required
       value={Number.isNaN(value) ? '' : value} onChange={(event) => set(key, event.target.valueAsNumber)} /></Field>
   }
 
@@ -163,6 +163,13 @@ export function SettingsView() {
             <Switch label={t('allowLan')} checked={settings.allowLan} onChange={(value) => set('allowLan', value)} />
           </div>
         </Panel>
+        <Panel title={t('protocolSpeed')}>
+          <div className="form-grid">
+            {numeric('hysteria2DefaultUpMbps', settings.hysteria2DefaultUpMbps ?? 100, 10000, 'hysteria2DefaultUpMbps', 0)}
+            {numeric('hysteria2DefaultDownMbps', settings.hysteria2DefaultDownMbps ?? 100, 10000, 'hysteria2DefaultDownMbps', 0)}
+          </div>
+          <p className="muted settings-note">{t('protocolSpeedHint')}</p>
+        </Panel>
         {testPanels.map(({ kind, title, urlLabel, url, timeout, concurrency }) => <Panel key={kind} title={t(title)}>
           <SettingsRow label={t(urlLabel)} value={settings[url]} disabled={busy} onClick={() => setUrlPicker(kind)} />
           <div className="form-grid test-number-fields">
@@ -182,6 +189,13 @@ export function SettingsView() {
                 onClick={() => void run(async () => { await bridge.relaunchAsAdmin?.() })}>{t('relaunchAsAdmin')}</Button>}
             </div>
           </div>
+        </Panel>}
+        {android && <Panel title={t('androidTunSettings')}>
+          <div className="form-grid">
+            {select('tunStack', [['mixed', 'mixed'], ['gvisor', 'literal'], ['system', 'system']])}
+            {numeric('androidTunMtu', settings.androidTunMtu ?? 1500, 65535, 'androidTunMtu', 576)}
+          </div>
+          <p className="muted settings-note">{t('androidTunMtuHint')}</p>
         </Panel>}
         {android && <Panel title={t('perApp')}>
           <Field label={t('perApp')}><select value={appSettings.mode} onChange={(event) =>

@@ -165,8 +165,12 @@ describe('core defaults', () => {
         mixedPort: 10808,
         clashApiPort: 19090,
         allowLan: false,
+        bypassChina: true,
         tunEnabled: false,
         tunMtu: 9000,
+        androidTunMtu: 1500,
+        hysteria2DefaultUpMbps: 100,
+        hysteria2DefaultDownMbps: 100,
         delayTestTimeoutMs: 5000,
         delayTestConcurrency: 8,
         speedTestTimeoutMs: 15000,
@@ -202,6 +206,33 @@ describe('core defaults', () => {
       webdavSync: { password: 'synthetic', lastSyncedAt: 105 },
     });
     expect(load({ webdavSync: { password: 20, lastSyncedAt: Infinity } }).webdavSync).toEqual(state.settings.webdavSync);
+  });
+
+  it('normalizes saved bandwidth and Android TUN MTU and preserves valid values', () => {
+    const state = createInitialState();
+    const load = (settings: unknown) => normalizePersistedState({ ...state, settings }).settings;
+    for (const invalid of [undefined, null, '1200', -1, 1500.5, NaN, Infinity]) {
+      expect(load({ hysteria2DefaultUpMbps: invalid, hysteria2DefaultDownMbps: invalid, androidTunMtu: invalid }))
+        .toMatchObject({ hysteria2DefaultUpMbps: 100, hysteria2DefaultDownMbps: 100, androidTunMtu: 1500 });
+    }
+    for (const invalid of [575, 65536]) expect(load({ androidTunMtu: invalid }).androidTunMtu).toBe(1500);
+    for (const androidTunMtu of [576, 65535]) {
+      const settings = { androidTunMtu, hysteria2DefaultUpMbps: 0, hysteria2DefaultDownMbps: 150, bypassChina: false };
+      expect(load(settings)).toMatchObject(settings);
+    }
+  });
+
+  it('migrates the old 10 MB preset and its default concurrency while preserving custom selections', () => {
+    const state = createInitialState();
+    const oldUrl = 'https://speed.cloudflare.com/__down?bytes=10485760';
+    const newUrl = 'https://speed.cloudflare.com/__down?bytes=52428800';
+    const customUrl = 'https://example.com/test';
+    const load = (speedTestUrl: string, speedTestConcurrency: number) =>
+      normalizePersistedState({ ...state, settings: { ...state.settings, speedTestUrl, speedTestConcurrency } }).settings;
+    expect(load(oldUrl, 2)).toMatchObject({ speedTestUrl: newUrl, speedTestConcurrency: 1 });
+    expect(load(oldUrl, 4)).toMatchObject({ speedTestUrl: newUrl, speedTestConcurrency: 4 });
+    expect(load(customUrl, 2)).toMatchObject({ speedTestUrl: customUrl, speedTestConcurrency: 2 });
+    expect(load(newUrl, 2)).toMatchObject({ speedTestUrl: newUrl, speedTestConcurrency: 2 });
   });
 
   it('formats bytes and speeds and handles missing measurements represented by non-finite or negative values', () => {

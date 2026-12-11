@@ -93,12 +93,18 @@ export function DashboardView({ openNodes }: { openNodes: () => void }) {
       <section className="bento-tile tile-gray">
         <span className="bento-tile-label">{t('tun')}</span>
         <div className="bento-tile-control">
-          <Switch
-            label={t(state.settings.tunEnabled ? 'enabled' : 'disabled')}
-            checked={state.settings.tunEnabled}
-            disabled={busy}
-            onChange={(value) => void changeSettings({ tunEnabled: value })}
-          />
+          {windows ? (
+            <Switch
+              label={t(state.settings.tunEnabled ? 'enabled' : 'disabled')}
+              checked={state.settings.tunEnabled}
+              disabled={busy}
+              onChange={(value) => void changeSettings({ tunEnabled: value })}
+            />
+          ) : (
+            <strong className="bento-tile-title">
+              {t(status.running ? 'androidTunActive' : 'androidTunAuto')}
+            </strong>
+          )}
         </div>
       </section>
 

@@ -69,7 +69,10 @@ function createRouteTargets(
     if (candidate.protocol === 'wireguard' && (modern || candidate.persistentKeepaliveInterval)) {
       endpoints.push(buildWireGuardEndpoint(candidate, tag));
     } else {
-      const outbound = buildOutboundFromNode(candidate, tag);
+      const outbound = buildOutboundFromNode(candidate, tag, {
+        hysteria2DefaultUpMbps: settings.hysteria2DefaultUpMbps,
+        hysteria2DefaultDownMbps: settings.hysteria2DefaultDownMbps,
+      });
       if (!outbound) throw new Error('Unsupported proxy protocol');
       outbounds.push(outbound);
     }
@@ -253,7 +256,7 @@ export function buildSingBoxConfig(options: SingBoxConfigOptions): Record<string
       type: 'tun',
       tag: TUN_TAG,
       address: ['172.19.0.1/30', 'fdfe:dcba:9876::1/126'],
-      mtu: settings.tunMtu,
+      mtu: platform === 'android' ? settings.androidTunMtu ?? 1500 : settings.tunMtu,
       stack: settings.tunStack,
       auto_route: true,
       ...(platform === 'android'
@@ -289,7 +292,7 @@ export function buildSingBoxConfig(options: SingBoxConfigOptions): Record<string
 }
 
 export function buildProbeBatchConfig({
-  nodes, startPort, logLevel = 'warn', schema,
+  nodes, startPort, logLevel = 'warn', schema, hysteria2DefaultUpMbps, hysteria2DefaultDownMbps,
 }: ProbeBatchConfigOptions): ProbeBatchConfigResult {
   if (!isPort(startPort) || (nodes.length > 0 && !isPort(startPort + nodes.length - 1))) {
     throw new RangeError('Probe ports must be within 1–65535');
@@ -309,7 +312,7 @@ export function buildProbeBatchConfig({
     if (node.protocol === 'wireguard' && (modern || node.persistentKeepaliveInterval)) {
       endpoints.push(buildWireGuardEndpoint(node, tag));
     } else {
-      outbounds.push(buildOutboundFromNode(node, tag));
+      outbounds.push(buildOutboundFromNode(node, tag, { hysteria2DefaultUpMbps, hysteria2DefaultDownMbps }));
     }
     rules.push({ inbound, ...routeTo(tag) });
     return { nodeId: node.id, port, tag };
@@ -325,7 +328,7 @@ export function buildProbeBatchConfig({
       inbounds,
       outbounds,
       ...(endpoints.length ? { endpoints } : {}),
-      ...(modern ? { dns: { servers: [{ type: 'local', tag: 'dns-local' }] } } : {}),
+      ...(modern ? { dns: { strategy: 'prefer_ipv4', servers: [{ type: 'local', tag: 'dns-local' }] } } : {}),
       route: { rules, ...(modern ? { default_domain_resolver: 'dns-local' } : { final: 'probe-block' }) },
     },
     portMap,

@@ -15,6 +15,8 @@ const base = {
 };
 const uuid = '00000000-0000-4000-8000-000000000001';
 const proxy: ProxyNode = { ...base, protocol: 'vless', uuid };
+const hysteria2: ProxyNode = { ...base, protocol: 'hysteria2', password: 'mock-hy2' };
+const tuic: ProxyNode = { ...base, protocol: 'tuic', uuid, password: 'mock-tuic' };
 const wireguard: ProxyNode = {
   ...base, protocol: 'wireguard', server: '192.0.2.7', port: 51820,
   privateKey: 'test-private', peerPublicKey: 'test-public', preSharedKey: 'test-preshared',
@@ -25,7 +27,7 @@ function configOptions(
   settings: Partial<AppSettings> = {}, options: Partial<SingBoxConfigOptions> = {},
 ): SingBoxConfigOptions {
   return {
-    node: proxy, settings: { ...createDefaultSettings(), ...settings },
+    node: proxy, settings: { ...createDefaultSettings(), bypassChina: false, ...settings },
     rules: [], clashApiSecret: 'test-api-secret', ...options,
   };
 }
@@ -135,16 +137,55 @@ describe('remote rule-set sources', () => {
   });
 });
 
-const singBox = process.env.APPDATA && join(process.env.APPDATA, 'PrismFlow', 'bin', 'sing-box.exe');
+function allProtocolOptions(): SingBoxConfigOptions & { nodes: ProxyNode[] } {
+  const fixtures: ProxyNode[] = [
+    { ...proxy, flow: 'xtls-rprx-vision', tls: { enabled: true, serverName: 'example.com' } },
+    { ...base, protocol: 'vmess', uuid },
+    { ...base, protocol: 'trojan', password: 'mock-trojan', transport: { type: 'grpc', serviceName: 'fixture' } },
+    { ...base, protocol: 'shadowsocks', method: 'aes-256-gcm', password: 'mock-ss' },
+    hysteria2,
+    tuic,
+    {
+      ...wireguard, privateKey: Buffer.alloc(32, 1).toString('base64'),
+      peerPublicKey: Buffer.alloc(32, 2).toString('base64'), preSharedKey: undefined,
+    },
+    { ...base, protocol: 'socks', port: 1080 },
+    { ...base, protocol: 'http', port: 8080 },
+  ];
+  const nodes = fixtures.map((node) => ({ ...node, id: node.protocol }));
+  return {
+    ...configOptions({ bypassChina: true }, {
+      schema: 'modern', platform: 'windows', node: nodes[0],
+      scenarios: nodes.slice(1).map((node) => scenario(node.id, {
+        target: { type: 'node', nodeId: node.id },
+      })),
+    }),
+    nodes,
+  };
+}
+
+const configuredSingBox = process.env.PRISMFLOW_SING_BOX_PATH;
+const singBox = configuredSingBox ?? (process.env.APPDATA && join(process.env.APPDATA, 'PrismFlow', 'bin', 'sing-box.exe'));
 const hasSingBox1148 = singBox && existsSync(singBox) && /^sing-box version 1\.14\.8\r?$/m.test(
   spawnSync(singBox, ['version'], { encoding: 'utf8', windowsHide: true, timeout: 5000 }).stdout ?? '',
 );
 
-it.skipIf(!hasSingBox1148)('validates the compiled multi-node config with real sing-box 1.14.8 check -c', () => {
+it.skipIf(!configuredSingBox && !hasSingBox1148).each([
+  ['multi-node routing', () => buildSingBoxConfig(multiNodeOptions())],
+  ['all nine live protocols', () => buildSingBoxConfig(allProtocolOptions())],
+  ['all nine probe protocols', () => {
+    const { nodes, schema, settings } = allProtocolOptions();
+    const { hysteria2DefaultUpMbps, hysteria2DefaultDownMbps } = settings;
+    return buildProbeBatchConfig({
+      nodes, startPort: 25000, schema, hysteria2DefaultUpMbps, hysteria2DefaultDownMbps,
+    }).config;
+  }],
+] as const)('validates %s with real sing-box 1.14.8 check -c', (_, buildConfig) => {
+  expect(hasSingBox1148, 'PRISMFLOW_SING_BOX_PATH must point to sing-box 1.14.8').toBe(true);
   const directory = mkdtempSync(join(tmpdir(), 'prismflow-config-check-'));
   try {
     const configPath = join(directory, 'config.json');
-    writeFileSync(configPath, JSON.stringify(buildSingBoxConfig(multiNodeOptions())));
+    writeFileSync(configPath, JSON.stringify(buildConfig()));
     const check = spawnSync(singBox!, ['check', '-c', configPath], {
       cwd: directory, encoding: 'utf8', windowsHide: true, timeout: 5000,
     });
@@ -160,7 +201,7 @@ describe('buildOutboundFromNode', () => {
       ...proxy, flow: 'xtls-rprx-vision', encryption: 'none', transport: { type: 'tcp' },
       tls: { enabled: true, serverName: 'sni.example.com', reality: { publicKey: 'test-key', shortId: 'abcd' } },
     }, {
-      uuid, flow: 'xtls-rprx-vision',
+      uuid, flow: 'xtls-rprx-vision', packet_encoding: 'xudp',
       tls: {
         enabled: true, server_name: 'sni.example.com',
         utls: { enabled: true, fingerprint: 'chrome' },
@@ -172,14 +213,17 @@ describe('buildOutboundFromNode', () => {
       tls: { enabled: true, insecure: false, alpn: ['http/1.1'], fingerprint: 'firefox' },
       transport: { type: 'ws', path: '/ws', host: 'edge.example.com', headers: { 'X-Test': 'value' } },
     }, {
-      uuid, alter_id: 0, security: 'aes-128-gcm',
+      uuid, alter_id: 0, security: 'aes-128-gcm', packet_encoding: 'xudp',
       tls: { enabled: true, insecure: false, alpn: ['http/1.1'], utls: { enabled: true, fingerprint: 'firefox' } },
       transport: { type: 'ws', path: '/ws', headers: { Host: 'edge.example.com', 'X-Test': 'value' } },
     }],
     [{
       ...base, protocol: 'trojan', password: 'mock-trojan',
       transport: { type: 'grpc', serviceName: 'test-service' },
-    }, { password: 'mock-trojan', tls: { enabled: true }, transport: { type: 'grpc', service_name: 'test-service' } }],
+    }, {
+      password: 'mock-trojan', tls: { enabled: true },
+      transport: { type: 'grpc', service_name: 'test-service', idle_timeout: '15s', ping_timeout: '15s' },
+    }],
     [{
       ...base, protocol: 'shadowsocks', method: 'aes-256-gcm', password: 'mock-ss',
       plugin: 'obfs', pluginOpts: 'obfs=http;obfs-host=example.com',
@@ -219,6 +263,21 @@ describe('buildOutboundFromNode', () => {
       });
     });
   }
+
+  it('enables XUDP for plain VLESS and defaults TUIC to BBR and native UDP relay', () => {
+    expect(buildOutboundFromNode(proxy)).toMatchObject({ packet_encoding: 'xudp' });
+    expect(buildOutboundFromNode(tuic)).toMatchObject({ congestion_control: 'bbr', udp_relay_mode: 'native' });
+  });
+
+  it('uses the Hysteria2 default bandwidth for each unset or zero node value and omits zero defaults', () => {
+    const settings = createDefaultSettings();
+    expect(buildOutboundFromNode(hysteria2, 'proxy', settings)).toMatchObject({ up_mbps: 100, down_mbps: 100 });
+    expect(buildOutboundFromNode({ ...hysteria2, upMbps: 0, downMbps: 200 }, 'proxy', settings))
+      .toMatchObject({ up_mbps: 100, down_mbps: 200 });
+    const bbr = buildOutboundFromNode(hysteria2, 'proxy', { hysteria2DefaultUpMbps: 0, hysteria2DefaultDownMbps: 0 });
+    expect(bbr).not.toHaveProperty('up_mbps');
+    expect(bbr).not.toHaveProperty('down_mbps');
+  });
 
   it('handles HTTP and HTTPUpgrade hosts and plain connections', () => {
     expect(buildOutboundFromNode({
@@ -410,10 +469,20 @@ describe('buildSingBoxConfig', () => {
       rules: [rule('package', { matchType: 'process_name', values: ['net.example.app'] })],
     }));
     expect(config.inbounds).toHaveProperty('1.exclude_package', ['net.example.app']);
+    expect(config.inbounds).toHaveProperty('1.mtu', 1500);
     expect(config.route).not.toHaveProperty('auto_detect_interface');
     expect(config.route).toHaveProperty('rules.5', {
       package_name: ['net.example.app'], action: 'route', outbound: 'direct',
     });
+  });
+
+  it.each([
+    ['android', undefined, 1500],
+    ['android', 1420, 1420],
+    ['windows', 1420, 9000],
+  ] as const)('chooses the TUN MTU for %s with androidTunMtu %s', (platform, androidTunMtu, mtu) => {
+    const config = buildSingBoxConfig(configOptions({ tunEnabled: true, androidTunMtu }, { platform }));
+    expect(config.inbounds).toHaveProperty('1.mtu', mtu);
   });
 
   it('uses a WireGuard endpoint, typed DNS and rule actions in modern mode', () => {
@@ -737,6 +806,24 @@ describe('scenario routing', () => {
 });
 
 describe('buildProbeBatchConfig', () => {
+  it('uses the same protocol options as the live config and prefers IPv4 for probe DNS', () => {
+    const options = allProtocolOptions();
+    const { config } = buildProbeBatchConfig({
+      nodes: options.nodes, startPort: 25000, schema: 'modern',
+      hysteria2DefaultUpMbps: options.settings.hysteria2DefaultUpMbps,
+      hysteria2DefaultDownMbps: options.settings.hysteria2DefaultDownMbps,
+    });
+    const live = buildSingBoxConfig(options);
+    expect(config.dns).toMatchObject({ strategy: 'prefer_ipv4' });
+    const outbounds = config.outbounds as Array<Record<string, unknown>>;
+    const liveOutbounds = (live.outbounds as Array<Record<string, unknown>>).filter(({ type }) => type !== 'direct');
+    expect(outbounds.map(({ type }) => type)).toEqual(['vless', 'vmess', 'trojan', 'shadowsocks', 'hysteria2', 'tuic', 'socks', 'http']);
+    expect(config.endpoints).toMatchObject([{ type: 'wireguard' }]);
+    expect(outbounds.map(({ tag, ...outbound }) => outbound))
+      .toEqual(liveOutbounds.map(({ tag, ...outbound }) => outbound));
+    expect(outbounds[4]).toMatchObject({ up_mbps: 100, down_mbps: 100 });
+  });
+
   it('sets up loopback listeners with one outbound per entry, including repeated node IDs', () => {
     const { config, portMap } = buildProbeBatchConfig({
       nodes: [proxy, { ...wireguard, id: proxy.id }], startPort: 25000, logLevel: 'error',

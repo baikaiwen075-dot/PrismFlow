@@ -41,7 +41,12 @@ export function createCapacitorBridge(plugin: NativePlugin): PrismBridge {
     settings,
     probes: nodes.map((node) => ({
       nodeId: node.id,
-      config: buildProbeBatchConfig({ nodes: [node], startPort: 1 }).config,
+      config: buildProbeBatchConfig({
+        nodes: [node],
+        startPort: 1,
+        hysteria2DefaultUpMbps: settings.hysteria2DefaultUpMbps,
+        hysteria2DefaultDownMbps: settings.hysteria2DefaultDownMbps,
+      }).config,
     })),
   })
   const subscribe = <T>(event: string, listener: (value: T) => void) => {

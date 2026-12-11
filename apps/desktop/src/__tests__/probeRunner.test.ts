@@ -162,6 +162,22 @@ describe('ProbeRunner', () => {
     expect(stop).toHaveBeenCalledOnce();
   });
 
+  it('forwards Hysteria2 bandwidth settings to speed and delay probe configs', async () => {
+    const launch = vi.fn(async (_config: string) => { throw new Error('fixture stops before launch'); });
+    const runner = new ProbeRunner(launch, async () => 'modern');
+    const hysteria2 = { ...node('hy2', 443), protocol: 'hysteria2', password: 'fixture' } satisfies ProxyNode;
+    const settings = { ...createDefaultSettings(), hysteria2DefaultUpMbps: 50, hysteria2DefaultDownMbps: 0 };
+    await runner.testDownloadSpeed([hysteria2], settings);
+    await runner.testRealDelay([hysteria2], settings);
+
+    expect(launch).toHaveBeenCalledTimes(2);
+    for (const [config] of launch.mock.calls) {
+      const { outbounds } = JSON.parse(config) as { outbounds: Record<string, unknown>[] };
+      expect(outbounds.find(({ type }) => type === 'hysteria2')).toMatchObject({ up_mbps: 50 });
+      expect(outbounds.find(({ type }) => type === 'hysteria2')).not.toHaveProperty('down_mbps');
+    }
+  });
+
   it('excludes the ramp, computes a 500 ms sliding peak, and closes an unfinished download at eight seconds', async () => {
     const close = vi.fn();
     const rampBytes = 1024;

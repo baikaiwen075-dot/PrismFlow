@@ -13,8 +13,8 @@ export class UiError extends Error {
 const coreSettingKeys = [
   'mixedPort', 'clashApiPort', 'allowLan', 'routingMode', 'bypassLan', 'bypassChina', 'blockAds',
   'blockWebRtcStun', 'ruleSetSource', 'ruleSetUpdateInterval', 'ruleSetMirrorPrefix', 'ruleSetUrlTestInterval',
-  'chinaRuleSetUrls', 'adRuleSetUrls', 'systemProxyMode', 'tunEnabled', 'tunStack', 'tunMtu',
-  'dnsRemote', 'dnsDirect', 'fakeIpEnabled', 'perAppProxy',
+  'chinaRuleSetUrls', 'adRuleSetUrls', 'systemProxyMode', 'tunEnabled', 'tunStack', 'tunMtu', 'androidTunMtu',
+  'hysteria2DefaultUpMbps', 'hysteria2DefaultDownMbps', 'dnsRemote', 'dnsDirect', 'fakeIpEnabled', 'perAppProxy',
 ] as const satisfies readonly (keyof AppSettings)[]
 
 function clearRemovedTargets(state: PersistedState, nodeIds: ReadonlySet<string>, groupId?: string): PersistedState {

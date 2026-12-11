@@ -42,7 +42,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URI
 import java.net.URL
@@ -148,13 +150,32 @@ class ProxyBridgePlugin : Plugin() {
         JSObject().put("version", appVersion())
     }
 
+    private fun localProxy(): Proxy? {
+        if (!ProxyVpnService.status(context).optBoolean("running")) return null
+        val port = runCatching { context.readJson("state.json")?.optJSONObject("settings")?.optInt("mixedPort", 10808) }
+            .getOrNull()?.takeIf { it in 1..65535 } ?: 10808
+        return Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port))
+    }
+
+    private fun openProxyAware(url: URL, block: (HttpURLConnection) -> JSObject): JSObject {
+        val proxy = localProxy()
+        if (proxy != null) {
+            try {
+                return (url.openConnection(proxy) as HttpURLConnection).useConnection(block)
+            } catch (_: IOException) {
+                // Fall back to direct connection if local mixed proxy is unavailable.
+            }
+        }
+        return (url.openConnection(Proxy.NO_PROXY) as HttpURLConnection).useConnection(block)
+    }
+
     @PluginMethod fun checkAppUpdate(call: PluginCall) = io(call) {
         val repo = checkNotNull(call.getString("repo"))
         require(Regex("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+").matches(repo))
         require(repo.split('/').none { it == "." || it == ".." })
         val version = appVersion()
         val url = URL("https://api.github.com/repos/$repo/releases/latest")
-        (url.openConnection(Proxy.NO_PROXY) as HttpURLConnection).useConnection {
+        openProxyAware(url) {
             it.instanceFollowRedirects = false
             it.connectTimeout = 15_000
             it.readTimeout = 15_000
@@ -404,7 +425,7 @@ class ProxyBridgePlugin : Plugin() {
 
     @PluginMethod fun fetchSubscription(call: PluginCall) = io(call) {
         val url = httpUrl(checkNotNull(call.getString("url")))
-        (url.openConnection(Proxy.NO_PROXY) as HttpURLConnection).useConnection {
+        openProxyAware(url) {
             it.connectTimeout = 10_000
             it.readTimeout = 15_000
             it.setRequestProperty("User-Agent", call.getString("userAgent") ?: "PrismFlow")

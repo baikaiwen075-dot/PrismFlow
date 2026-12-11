@@ -166,11 +166,11 @@ function allProtocolOptions(): SingBoxConfigOptions & { nodes: ProxyNode[] } {
 
 const configuredSingBox = process.env.PRISMFLOW_SING_BOX_PATH;
 const singBox = configuredSingBox ?? (process.env.APPDATA && join(process.env.APPDATA, 'PrismFlow', 'bin', 'sing-box.exe'));
-const hasSingBox1148 = singBox && existsSync(singBox) && /^sing-box version 1\.14\.8\r?$/m.test(
+const hasSingBox114 = singBox && existsSync(singBox) && /^sing-box version 1\.14\.\d+\r?$/m.test(
   spawnSync(singBox, ['version'], { encoding: 'utf8', windowsHide: true, timeout: 5000 }).stdout ?? '',
 );
 
-it.skipIf(!configuredSingBox && !hasSingBox1148).each([
+it.skipIf(!configuredSingBox && !hasSingBox114).each([
   ['multi-node routing', () => buildSingBoxConfig(multiNodeOptions())],
   ['all nine live protocols', () => buildSingBoxConfig(allProtocolOptions())],
   ['all nine probe protocols', () => {
@@ -180,8 +180,8 @@ it.skipIf(!configuredSingBox && !hasSingBox1148).each([
       nodes, startPort: 25000, schema, hysteria2DefaultUpMbps, hysteria2DefaultDownMbps,
     }).config;
   }],
-] as const)('validates %s with real sing-box 1.14.8 check -c', (_, buildConfig) => {
-  expect(hasSingBox1148, 'PRISMFLOW_SING_BOX_PATH must point to sing-box 1.14.8').toBe(true);
+] as const)('validates %s with real sing-box 1.14.x check -c', (_, buildConfig) => {
+  expect(hasSingBox114, 'PRISMFLOW_SING_BOX_PATH must point to sing-box 1.14.x').toBe(true);
   const directory = mkdtempSync(join(tmpdir(), 'prismflow-config-check-'));
   try {
     const configPath = join(directory, 'config.json');
@@ -598,7 +598,7 @@ describe('scenario routing', () => {
       extraDomainSuffixes: ['dev.example'],
     });
     const custom = scenario('google');
-    const saved = { ...createInitialState(), scenarios: [savedAi, youtube, streaming, savedGitHub, telegram, custom] };
+    const saved = { ...createInitialState(), routingPresetVersion: undefined, scenarios: [savedAi, youtube, streaming, savedGitHub, telegram, custom] };
     const migrated = normalizePersistedState(saved);
     expect(migrated.scenarios).toEqual([
       {
@@ -618,6 +618,11 @@ describe('scenario routing', () => {
     expect(savedAi.ruleSetUrls).toHaveLength(3);
     expect(savedGitHub.extraDomainSuffixes).toEqual(['dev.example']);
     expect(normalizePersistedState({ ...saved, scenarios: [] }).scenarios).toEqual(createDefaultScenarioRules());
+    // Once migrated, user deletions from preset matchers stay deleted on reload.
+    const trimmedStreaming = { ...streaming, ruleSetUrls: [streaming.ruleSetUrls[0]] };
+    const edited = { ...migrated, scenarios: migrated.scenarios!.map((item) => item.id === streaming.id ? trimmedStreaming : item) };
+    expect(normalizePersistedState(edited).scenarios!.find((item) => item.id === streaming.id)?.ruleSetUrls)
+      .toEqual([streaming.ruleSetUrls[0]]);
   });
 
   it('reuses the main outbound and WireGuard endpoint across targets and shares one urltest group', () => {
@@ -884,5 +889,124 @@ describe('buildProbeBatchConfig', () => {
     expect(adapter.buildConfig).toBe(buildSingBoxConfig);
     expect(adapter.buildOutbound).toBe(buildOutboundFromNode);
     expect(adapter.buildProbeBatchConfig).toBe(buildProbeBatchConfig);
+  });
+
+  it('isolates unsupported nodes in buildProbeBatchConfig without failing healthy peers', () => {
+    const unsupportedVless: ProxyNode = { ...proxy, id: 'bad-vless', encryption: 'mlkem768x25519plus' };
+    const result = buildProbeBatchConfig({ nodes: [unsupportedVless, proxy], startPort: 26000, schema: 'modern' });
+    expect(result.portMap).toHaveLength(1);
+    expect(result.portMap[0].nodeId).toBe(proxy.id);
+    expect(result.skipped).toEqual([{ nodeId: 'bad-vless', error: expect.stringMatching(/VLESS encryption/i) }]);
+  });
+});
+
+describe('v0.1.6 security and compatibility regressions', () => {
+  it('sanitizes polluted geosite-cn/geoip-cn entries from adRuleSetUrls and never blocks China traffic', async () => {
+    const { defaultAdRuleSetUrls } = await import('../defaults.js');
+    const defaults = defaultAdRuleSetUrls('sagernet');
+    expect(defaults.every((url) => !url.includes('geosite-cn') && !url.includes('geoip-cn'))).toBe(true);
+
+    const polluted = {
+      ...createInitialState(),
+      settings: {
+        ...createDefaultSettings(),
+        blockAds: true,
+        bypassChina: true,
+        adRuleSetUrls: [
+          'https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs',
+          'https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs',
+          'https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs',
+          'https://raw.githubusercontent.com/privacy-protection-tools/anti-ad.github.io/master/docs/anti-ad-sing-box.srs',
+        ],
+      },
+    };
+    const healed = normalizePersistedState(polluted);
+    expect(healed.settings.adRuleSetUrls).toEqual([
+      'https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs',
+      'https://raw.githubusercontent.com/privacy-protection-tools/anti-ad.github.io/master/docs/anti-ad-sing-box.srs',
+    ]);
+    const config = buildSingBoxConfig({
+      node: proxy, settings: healed.settings, rules: [], clashApiSecret: 'secret', schema: 'modern',
+    }) as { route: { rules: Array<Record<string, unknown>>; rule_set: Array<{ tag: string; url: string }> } };
+    const cnTags = new Set(config.route.rule_set.filter((item) => item.url.includes('-cn.srs')).map((item) => item.tag));
+    const rejectRules = config.route.rules.filter((rule) => rule.action === 'reject');
+    for (const rule of rejectRules) {
+      const tags = (rule.rule_set as string[] | undefined) ?? [];
+      expect(tags.some((tag) => cnTags.has(tag))).toBe(false);
+    }
+  });
+
+  it('compiles TLS certificate_public_key_sha256 and Hysteria2 gecko obfs only on modern cores and isolates them on 1.11', () => {
+    const pin = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+    const pinnedNode: ProxyNode = { ...proxy, id: 'pinned', tls: { enabled: true, insecure: true, certificatePublicKeySha256: [pin] } };
+    expect(buildOutboundFromNode(pinnedNode, 'proxy', undefined, 'modern')).toMatchObject({
+      tls: { enabled: true, insecure: true, certificate_public_key_sha256: [pin] },
+    });
+    expect(() => buildOutboundFromNode(pinnedNode, 'proxy', undefined, '1.11')).toThrow(/certificate_public_key_sha256/);
+
+    const geckoHy2: ProxyNode = {
+      id: 'gecko', name: 'Gecko', protocol: 'hysteria2', server: '192.0.2.5', port: 443,
+      groupId: 'manual', password: 'pw', obfs: 'gecko', obfsPassword: 'sec', createdAt: 1, updatedAt: 1,
+    };
+    expect(buildOutboundFromNode(geckoHy2, 'proxy', undefined, 'modern')).toMatchObject({
+      obfs: { type: 'gecko', password: 'sec' },
+    });
+    expect(() => buildOutboundFromNode(geckoHy2, 'proxy', undefined, '1.11')).toThrow(/gecko/i);
+
+    // Secondary Gecko node must not break a healthy 1.11 config (e.g. Android libbox 1.11.15).
+    const legacyConfig = buildSingBoxConfig({
+      node: proxy,
+      nodes: [proxy, geckoHy2],
+      settings: createDefaultSettings(),
+      rules: [],
+      scenarios: [{
+        id: 'ai', presetKey: 'ai', name: 'AI', enabled: true, priority: 1,
+        ruleSetUrls: [], extraDomainSuffixes: ['openai.com'],
+        target: { type: 'node', nodeId: 'gecko' },
+      }],
+      clashApiSecret: 'secret',
+      schema: '1.11',
+    }) as { outbounds: Array<{ type: string; tag: string }> };
+    expect(legacyConfig.outbounds.some((item) => item.type === 'hysteria2')).toBe(false);
+  });
+
+  it('upgrades bare IP remote DNS to TCP when using an HTTP outbound and preserves explicit WS early data', () => {
+    const httpNode: ProxyNode = {
+      id: 'http-1', name: 'HTTP', protocol: 'http', server: '192.0.2.9', port: 8080,
+      groupId: 'manual', createdAt: 1, updatedAt: 1,
+    };
+    const modernConfig = buildSingBoxConfig({
+      node: httpNode,
+      settings: { ...createDefaultSettings(), dnsRemote: '1.1.1.1' },
+      rules: [],
+      clashApiSecret: 'secret',
+      schema: 'modern',
+    }) as { dns: { servers: Array<Record<string, unknown>> } };
+    expect(modernConfig.dns.servers[0]).toMatchObject({ type: 'tcp', tag: 'dns-remote', server: '1.1.1.1', detour: 'proxy' });
+
+    const legacyConfig = buildSingBoxConfig({
+      node: httpNode,
+      settings: { ...createDefaultSettings(), dnsRemote: '1.1.1.1' },
+      rules: [],
+      clashApiSecret: 'secret',
+      schema: '1.11',
+    }) as { dns: { servers: Array<Record<string, unknown>> } };
+    expect(legacyConfig.dns.servers[0]).toMatchObject({ address: 'tcp://1.1.1.1', tag: 'dns-remote', detour: 'proxy' });
+
+    expect(() => buildSingBoxConfig({
+      node: httpNode,
+      settings: { ...createDefaultSettings(), dnsRemote: 'quic://dns.adguard.com' },
+      rules: [],
+      clashApiSecret: 'secret',
+      schema: 'modern',
+    })).toThrow(/HTTP proxy outbound cannot carry QUIC DNS/i);
+
+    const wsNode: ProxyNode = {
+      ...proxy,
+      transport: { type: 'ws', path: '/ws', maxEarlyData: 2048, earlyDataHeaderName: 'X-Early-Data' },
+    };
+    expect(buildOutboundFromNode(wsNode, 'proxy', undefined, 'modern')).toMatchObject({
+      transport: { type: 'ws', path: '/ws', max_early_data: 2048, early_data_header_name: 'X-Early-Data' },
+    });
   });
 });

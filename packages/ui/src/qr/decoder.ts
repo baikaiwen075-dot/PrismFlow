@@ -13,13 +13,13 @@ function bounded<T>(ms: number, work: (signal: AbortSignal) => Promise<T>): Prom
   const controller = new AbortController()
   const timeout = window.setTimeout(() => controller.abort(new Error('qr_timeout')), ms)
   const timedOut = new Promise<never>((_, reject) => {
-    controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true })
+    controller.signal.addEventListener('abort', () => reject(new Error('qr_timeout')), { once: true })
   })
   return Promise.race([timedOut, work(controller.signal)]).finally(() => window.clearTimeout(timeout))
 }
 
 async function decode(source: QrSource, width: number, height: number, signal: AbortSignal, tiled = true): Promise<string | null> {
-  signal.throwIfAborted()
+  if (signal.aborted) throw new Error('qr_timeout')
   const { BarcodeDetector } = globalThis as typeof globalThis & {
     BarcodeDetector?: new (options: { formats: string[] }) => {
       detect(source: QrSource): Promise<Array<{ rawValue: string }>>
@@ -53,7 +53,7 @@ async function decode(source: QrSource, width: number, height: number, signal: A
     for (let row = 0; row < grid; row++) {
       for (let col = 0; col < grid; col++) {
         await new Promise((resolve) => window.setTimeout(resolve, 0))
-        signal.throwIfAborted()
+        if (signal.aborted) throw new Error('qr_timeout')
         const x = Math.max(0, (col - overlap) * stepX)
         const y = Math.max(0, (row - overlap) * stepY)
         const right = Math.min(width, (col + 1 + overlap) * stepX)
@@ -82,7 +82,7 @@ export function decodeQrFromDataUrl(dataUrl: string): Promise<string | null> {
 
 function readImage(blob: Blob, signal: AbortSignal): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
-    signal.throwIfAborted()
+    if (signal.aborted) throw new Error('qr_timeout')
     const reader = new FileReader()
     const img = new Image()
     const fail = () => {
@@ -112,7 +112,7 @@ export function decodeQrFromImageBlob(blob: Blob): Promise<string | null> {
         const image = await createImageBitmap(blob)
         if (bitmapSignal.aborted) {
           image.close()
-          bitmapSignal.throwIfAborted()
+          throw new Error('qr_timeout')
         }
         return image
       }).catch(() => undefined)
@@ -146,11 +146,10 @@ export async function captureAndDecodeScreenQr(): Promise<ScreenScanResult> {
   }
 
   const video = document.createElement('video')
-  video.muted = true
-  video.playsInline = true
-  video.srcObject = stream
-
   try {
+    video.muted = true
+    video.playsInline = true
+    video.srcObject = stream
     await new Promise<void>((resolve, reject) => {
       const timeout = window.setTimeout(() => reject(new Error('frame_timeout')), 5000)
       video.onloadeddata = () => {
@@ -165,7 +164,13 @@ export async function captureAndDecodeScreenQr(): Promise<ScreenScanResult> {
     })
 
     // Allow one paint frame so the capture surface has valid pixels.
-    await new Promise((resolve) => window.requestAnimationFrame(() => resolve(undefined)))
+    await new Promise<void>((resolve, reject) => {
+      const frame = window.requestAnimationFrame(() => { window.clearTimeout(timeout); resolve() })
+      const timeout = window.setTimeout(() => {
+        window.cancelAnimationFrame(frame)
+        reject(new Error('frame_timeout'))
+      }, 1500)
+    })
 
     const canvas = document.createElement('canvas')
     canvas.width = video.videoWidth || 1280

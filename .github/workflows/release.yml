@@ -13,8 +13,36 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-windows:
+  verify-release:
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify tag matches package and Android versions
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const expected = process.env.RELEASE_TAG.replace(/^v/, "");
+            for (const file of ["package.json", "packages/core/package.json", "packages/ui/package.json", "apps/desktop/package.json"]) {
+              const actual = JSON.parse(fs.readFileSync(file, "utf8")).version;
+              if (actual !== expected) throw new Error(`${file} version (${actual}) does not match tag ${process.env.RELEASE_TAG}`);
+            }
+            const gradle = fs.readFileSync("apps/android/android/app/build.gradle.kts", "utf8");
+            const match = /versionName\s*=\s*"([^"]+)"/.exec(gradle);
+            if (!match || match[1] !== expected) {
+              throw new Error(`Android versionName (${match?.[1] ?? "missing"}) does not match tag ${process.env.RELEASE_TAG}`);
+            }
+            console.log(`Verified release version ${expected}`);
+          '
+
+  build-windows:
+    needs: [verify-release]
+    if: always() && (github.event_name == 'workflow_dispatch' || (github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && needs.verify-release.result == 'success'))
     runs-on: windows-latest
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
@@ -43,7 +71,8 @@ jobs:
           if-no-files-found: error
 
   build-android:
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    needs: [verify-release]
+    if: always() && (github.event_name == 'workflow_dispatch' || (github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && needs.verify-release.result == 'success'))
     runs-on: ubuntu-latest
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
@@ -108,8 +137,11 @@ jobs:
             unset ANDROID_KEYSTORE_BASE64
             gradle --no-daemon :app:assembleRelease
             cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/PrismFlow-android.apk"
+          elif [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            echo "::error::ANDROID_KEYSTORE_* secrets are required for tagged releases; refusing to publish an ephemerally signed debug APK."
+            exit 1
           else
-            echo "::warning::ANDROID_KEYSTORE_* secrets not configured; building debug APK instead of permanently signed release APK."
+            echo "::warning::ANDROID_KEYSTORE_* secrets not configured; building CI-only debug APK."
             gradle --no-daemon :app:assembleDebug
             cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/PrismFlow-android-debug.apk"
           fi
@@ -124,7 +156,8 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    needs: [build-windows, build-android]
+    needs: [verify-release, build-windows, build-android]
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -140,5 +173,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          if ls ./*debug*.apk >/dev/null 2>&1; then
+            echo "::error::Refusing to publish debug APK in a GitHub Release."
+            exit 1
+          fi
           sha256sum ./*.exe ./*.zip ./*.apk > SHA256SUMS.txt
           gh release create "$RELEASE_TAG" --verify-tag --generate-notes ./*.exe ./*.zip ./*.apk SHA256SUMS.txt

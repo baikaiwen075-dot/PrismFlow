@@ -1,6 +1,6 @@
 import { buildSingBoxConfig, createInitialState, filterNodes, MANUAL_GROUP_ID, normalizePersistedState, parseSubscriptionContent, parseSubscriptionUserInfo,
   serializeProxyUri, type AppSettings, type CoreStatus, type LogEntry, type PersistedState,
-  type PlatformInfo, type ProxyNode, type RoutingRule, type ScenarioRule, type SubscriptionGroup } from '@prismflow/core'
+  type PlatformInfo, type ProxyNode, type RoutingRule, type ScenarioRule, type SubscriptionGroup, type UpdateProgressEvent } from '@prismflow/core'
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { getPrismBridge } from './bridge'
 import { type Message, translate } from './i18n'
@@ -32,6 +32,18 @@ function clearRemovedTargets(state: PersistedState, nodeIds: ReadonlySet<string>
   }
 }
 
+function usesTargets(state: PersistedState, nodeIds: ReadonlySet<string>, groupIds: ReadonlySet<string>): boolean {
+  if (state.settings.routingMode !== 'rule') return false
+  if (state.scenarios?.some(({ enabled, target }) => enabled && (
+    (target.type === 'node' && nodeIds.has(target.nodeId))
+    || (target.type === 'group' && groupIds.has(target.groupId))
+  ))) return true
+  return state.rules.some(({ enabled, action, targetNodeId, targetGroupId }) => enabled && action === 'proxy' && (
+    (targetNodeId !== undefined && nodeIds.has(targetNodeId))
+    || (targetGroupId !== undefined && groupIds.has(targetGroupId))
+  ))
+}
+
 export function usePrismController() {
   const [bridge] = useState(getPrismBridge)
   const [state, setState] = useState(createInitialState)
@@ -46,8 +58,12 @@ export function usePrismController() {
   const [logs, setLogs] = useState<LogEntry[]>([])
   const [notice, setNotice] = useState<{ key: Message; detail?: string; error?: boolean }>()
   const pendingSaves = useRef<Promise<void>>(Promise.resolve())
+  const operationQueue = useRef<Promise<void>>(Promise.resolve())
   const operation = useRef(false)
   const [updating, setUpdating] = useState<string[]>([])
+  const [updateWorking, setUpdateWorking] = useState(false)
+  const [appUpdateProgress, setAppUpdateProgress] = useState<UpdateProgressEvent>()
+  const [coreUpdateProgress, setCoreUpdateProgress] = useState<UpdateProgressEvent>()
   const subscriptions = useRef(new Set<string>())
   const autoAttempts = useRef(new Map<string, number>())
   const t = translate(state.settings.language)
@@ -101,10 +117,14 @@ export function usePrismController() {
   useEffect(() => {
     const offTraffic = bridge.onTraffic((traffic) => setHistory((current) => [...current.slice(-59), traffic]))
     const offLogs = bridge.onLog((entry) => setLogs((current) => [...current.slice(-499), entry]))
+    const offUpdate = bridge.onUpdateProgress?.((event) => {
+      if (event.target === 'app') setAppUpdateProgress(event)
+      else if (event.target === 'core') setCoreUpdateProgress(event)
+    })
     const poll = window.setInterval(() => {
       if (!operation.current) void refreshStatus().catch(() => {})
     }, 2500)
-    return () => { offTraffic(); offLogs(); window.clearInterval(poll) }
+    return () => { offTraffic(); offLogs(); offUpdate?.(); window.clearInterval(poll) }
   }, [bridge, refreshStatus])
 
   useEffect(() => {
@@ -145,19 +165,43 @@ export function usePrismController() {
     if (operation.current) return false
     operation.current = true
     setBusy(true)
-    try { await work(); return true }
+    let release!: () => void
+    const previous = operationQueue.current
+    const currentOp = new Promise<void>((resolve) => { release = resolve })
+    operationQueue.current = previous.then(() => currentOp)
+    try { await previous; await work(); return true }
     catch (error) { report(error); return false }
     finally {
       await refreshStatus().catch(() => {})
       operation.current = false
       setBusy(false)
+      release()
     }
+  }, [refreshStatus, report])
+
+  const runSerialized = useCallback((work: () => Promise<void>): Promise<boolean> => {
+    const task = operationQueue.current.then(async () => {
+      operation.current = true
+      setBusy(true)
+      try { await work(); return true }
+      catch (error) { report(error); return false }
+      finally {
+        await refreshStatus().catch(() => {})
+        operation.current = false
+        setBusy(false)
+      }
+    })
+    operationQueue.current = task.then(() => undefined, () => undefined)
+    return task
   }, [refreshStatus, report])
 
   const configure = useCallback(async (node: ProxyNode, current: PersistedState) => {
     const { settings, rules, nodes, groups, scenarios } = current
     const native = platform.platform === 'browser' ? undefined : platform.platform
-    const version = /\b(?:v)?(\d+)\.(\d+)/.exec(statusRef.current.coreVersion ?? '')
+    const detectedVersion = native === 'windows'
+      ? await bridge.getCoreVersion().catch(() => statusRef.current.coreVersion ?? null)
+      : statusRef.current.coreVersion
+    const version = /\b(?:v)?(\d+)\.(\d+)/.exec(detectedVersion ?? statusRef.current.coreVersion ?? '')
     const modern = version && (Number(version[1]) > 1 || (Number(version[1]) === 1 && Number(version[2]) >= 13))
     const runtimeSettings = native === 'android' ? { ...settings, tunEnabled: true } : settings
     const config = JSON.stringify(buildSingBoxConfig({ node, settings: runtimeSettings, rules, nodes, groups, scenarios, platform: native,
@@ -168,9 +212,16 @@ export function usePrismController() {
 
   const connect = (node: ProxyNode) => run(async () => {
     const current = stateRef.current
+    if (!current.nodes.some(({ id }) => id === node.id)) return
+    statusRef.current = { ...statusRef.current, connecting: true, nodeId: node.id }
+    setStatus(statusRef.current)
     setHistory([])
     await configure(node, current)
-    commit((latest) => ({ ...latest, activeNodeId: node.id }))
+    if (!stateRef.current.nodes.some(({ id }) => id === node.id)) {
+      await bridge.stopProxy()
+      return
+    }
+    commit((latest) => latest.nodes.some(({ id }) => id === node.id) ? { ...latest, activeNodeId: node.id } : latest)
   })
 
   const changeSettings = async (patch: Partial<AppSettings>) => {
@@ -230,7 +281,23 @@ export function usePrismController() {
   const saveNode = (node: ProxyNode) => run(async () => {
     const current = stateRef.current
     if (!current.groups.some(({ id }) => id === node.groupId)) throw new UiError('invalidNode')
-    if (statusRef.current.running && statusRef.current.nodeId === node.id) await configure(node, current)
+    const previous = current.nodes.find(({ id }) => id === node.id)
+    const nextNodes = previous
+      ? current.nodes.map((item) => item.id === node.id ? node : item)
+      : [...current.nodes, node]
+    const nextState: PersistedState = { ...current, nodes: nextNodes }
+    if (statusRef.current.running) {
+      const runningNodeId = statusRef.current.nodeId
+      if (runningNodeId === node.id) {
+        await configure(node, nextState)
+      } else {
+        const affectedGroups = new Set([node.groupId, ...(previous ? [previous.groupId] : [])])
+        if (usesTargets(nextState, new Set([node.id]), affectedGroups)) {
+          const runningNode = nextNodes.find(({ id }) => id === runningNodeId)
+          if (runningNode) await configure(runningNode, nextState)
+        }
+      }
+    }
     commit((latest) => ({
       ...latest, nodes: latest.nodes.some(({ id }) => id === node.id)
         ? latest.nodes.map((item) => item.id === node.id ? node : item)
@@ -285,37 +352,60 @@ export function usePrismController() {
       setUpdating([...subscriptions.current])
       try {
         const { nodes, usage, skipped } = await fetchSubscription(group)
-        const current = stateRef.current
-        if (!current.groups.includes(group)) return
-        const existing = new Map<string, ProxyNode[]>()
-        for (const node of current.nodes) {
-          if (node.groupId !== group.id) continue
-          const key = serializeProxyUri(node)
-          const matches = existing.get(key)
-          if (matches) matches.push(node)
-          else existing.set(key, [node])
-        }
-        const next = nodes.map((node) => existing.get(serializeProxyUri(node))?.shift() ?? node)
-        const ids = new Set(next.map(({ id }) => id))
-        const removed = (nodeId?: string | null) => current.nodes.some((node) =>
-          node.id === nodeId && node.groupId === group.id && !ids.has(node.id))
-        if (statusRef.current.running && removed(statusRef.current.nodeId)) {
-          if (!await run(() => bridge.stopProxy())) return
-        }
-        commit((latest) => latest.groups.includes(group) ? {
-          ...clearRemovedTargets(latest, new Set(latest.nodes.filter(({ id }) => removed(id)).map(({ id }) => id))),
-          nodes: [...latest.nodes.filter(({ groupId }) => groupId !== group.id), ...next],
-          activeNodeId: removed(latest.activeNodeId) ? null : latest.activeNodeId,
-          groups: latest.groups.map((item) => item === group ? { ...group, usage, lastUpdatedAt: Date.now() } : item),
-        } : latest)
-        if (skipped) setNotice({ key: 'skipped', detail: String(skipped) })
+        const applied = await runSerialized(async () => {
+          const current = stateRef.current
+          const liveGroup = current.groups.find((item) => item.id === group.id)
+          if (!liveGroup) return
+          const existing = new Map<string, ProxyNode[]>()
+          for (const node of current.nodes) {
+            if (node.groupId !== group.id) continue
+            const key = serializeProxyUri(node)
+            const matches = existing.get(key)
+            if (matches) matches.push(node)
+            else existing.set(key, [node])
+          }
+          const next = nodes.map((node) => existing.get(serializeProxyUri(node))?.shift() ?? node)
+          const ids = new Set(next.map(({ id }) => id))
+          const removedIds = new Set(current.nodes
+            .filter((node) => node.groupId === group.id && !ids.has(node.id))
+            .map(({ id }) => id))
+          const nextNodes = [...current.nodes.filter(({ groupId }) => groupId !== group.id), ...next]
+          const nextState: PersistedState = {
+            ...clearRemovedTargets(current, removedIds),
+            nodes: nextNodes,
+            activeNodeId: current.activeNodeId && removedIds.has(current.activeNodeId) ? null : current.activeNodeId,
+            groups: current.groups.map((item) => item.id === group.id ? { ...liveGroup, usage, lastUpdatedAt: Date.now() } : item),
+          }
+          if (statusRef.current.running) {
+            const runningNodeId = statusRef.current.nodeId
+            if (runningNodeId && removedIds.has(runningNodeId)) {
+              await bridge.stopProxy()
+            } else if (runningNodeId && usesTargets(current, removedIds, new Set([group.id]))) {
+              const runningNode = nextNodes.find(({ id }) => id === runningNodeId)
+              if (runningNode) await configure(runningNode, nextState)
+            }
+          }
+          commit((latest) => {
+            const targetGroup = latest.groups.find((item) => item.id === group.id)
+            if (!targetGroup) return latest
+            const mergedNodes = [...latest.nodes.filter(({ groupId }) => groupId !== group.id), ...next]
+            const mergedNodeIds = new Set(mergedNodes.map(({ id }) => id))
+            return {
+              ...clearRemovedTargets(latest, removedIds),
+              nodes: mergedNodes,
+              activeNodeId: latest.activeNodeId && mergedNodeIds.has(latest.activeNodeId) ? latest.activeNodeId : null,
+              groups: latest.groups.map((item) => item.id === group.id ? { ...targetGroup, usage, lastUpdatedAt: Date.now() } : item),
+            }
+          })
+        })
+        if (applied && skipped) setNotice({ key: 'skipped', detail: String(skipped) })
       } catch (error) { report(error) }
       finally {
         subscriptions.current.delete(group.id)
         setUpdating([...subscriptions.current])
       }
     }))
-  }, [bridge, commit, fetchSubscription, report, run])
+  }, [bridge, commit, configure, fetchSubscription, report, runSerialized])
 
   useEffect(() => {
     if (!ready) return
@@ -335,14 +425,30 @@ export function usePrismController() {
 
   const moveNodesToGroup = useCallback((nodeIds: Set<string>, targetGroupId: string) => {
     if (!nodeIds.size) return
-    commit((current) => {
-      if (!current.groups.some((item) => item.id === targetGroupId)) return current
+    const current = stateRef.current
+    if (!current.groups.some((item) => item.id === targetGroupId)) return
+    const affectedGroups = new Set<string>([targetGroupId])
+    for (const node of current.nodes) {
+      if (nodeIds.has(node.id)) affectedGroups.add(node.groupId)
+    }
+    const applyMove = (base: PersistedState): PersistedState => {
+      if (!base.groups.some((item) => item.id === targetGroupId)) return base
       return {
-        ...current,
-        nodes: current.nodes.map((node) => nodeIds.has(node.id) ? { ...node, groupId: targetGroupId, updatedAt: Date.now() } : node),
+        ...base,
+        nodes: base.nodes.map((node) => nodeIds.has(node.id) ? { ...node, groupId: targetGroupId, updatedAt: Date.now() } : node),
       }
-    })
-  }, [commit])
+    }
+    if (statusRef.current.running && usesTargets(current, nodeIds, affectedGroups)) {
+      void run(async () => {
+        const nextState = applyMove(stateRef.current)
+        const runningNode = nextState.nodes.find(({ id }) => id === statusRef.current.nodeId)
+        if (runningNode) await configure(runningNode, nextState)
+        commit(applyMove)
+      })
+      return
+    }
+    commit(applyMove)
+  }, [commit, configure, run])
 
   const deleteGroup = (groupId: string, deleteContainedNodes: boolean) => {
     if (groupId === MANUAL_GROUP_ID) return Promise.resolve(false)
@@ -362,14 +468,16 @@ export function usePrismController() {
     )
   }
 
-  const active = state.nodes.find(({ id }) => id === (status.running ? status.nodeId : state.activeNodeId))
+  const active = state.nodes.find(({ id }) => id === (status.running || status.connecting ? status.nodeId : state.activeNodeId))
+  const latestTraffic = history.length ? history[history.length - 1] : emptyTraffic
   return {
     bridge, state, platform: platform.platform, status, ready, loadError, initialize, t, busy, active,
-    history, traffic: history.at(-1) ?? emptyTraffic, logs, clearLogs: () => setLogs([]), notice, setNotice, report,
+    history, traffic: latestTraffic, logs, clearLogs: () => setLogs([]), notice, setNotice, report,
     commit, run, connect, changeRules, changeScenarios, changeSettings, replaceState, saveNode, removeNodes, saveGroups, moveNodesToGroup, deleteGroup,
     updating, fetchSubscription, updateSubscriptions,
+    updateWorking, setUpdateWorking, appUpdateProgress, coreUpdateProgress,
     toggle: async () => {
-      if (statusRef.current.running) return run(() => bridge.stopProxy())
+      if (statusRef.current.running || statusRef.current.connecting) return run(() => bridge.stopProxy())
       const node = active ?? state.nodes[0]
       return node ? connect(node) : false
     },

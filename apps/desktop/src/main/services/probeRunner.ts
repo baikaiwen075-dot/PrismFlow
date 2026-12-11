@@ -132,8 +132,10 @@ async function throughProxy(
       clearTimeout(timer);
       reply.close();
     }
-    if (bytesDownloaded === 0 && (windowEnded || timeout.aborted)) {
-      throw new Error('Download timed out before receiving data');
+    if (bytesDownloaded === 0) {
+      throw new Error(windowEnded || timeout.aborted
+        ? 'Download timed out before receiving data'
+        : 'Speed test endpoint returned an empty response');
     }
     const elapsed = windowEnded ? windowMs : Math.min(windowMs, performance.now() - bodyStart);
     const bytesPerSecond = elapsed > 2_000 ? rate(sustainedBytes, elapsed - rampMs) : rate(bytesDownloaded, elapsed);
@@ -186,30 +188,46 @@ export class ProbeRunner {
       for (let index = 0; index < nodes.length && !signal.aborted; index += maxBatchPorts) {
         const chunk = nodes.slice(index, index + maxBatchPorts);
         let core: RunningCore | undefined;
-        let ports: number[];
+        let ports: number[] = [];
+        let runnable: Array<{ node: ProxyNode; offset: number }> = [];
         try {
-          ports = await allocateProbePorts(chunk.length);
           signal.throwIfAborted();
-          const { config } = buildProbeBatchConfig({
+          const built = buildProbeBatchConfig({
             nodes: chunk, startPort: 1, schema,
             hysteria2DefaultUpMbps: settings.hysteria2DefaultUpMbps,
             hysteria2DefaultDownMbps: settings.hysteria2DefaultDownMbps,
           });
-          const inbounds = config.inbounds as Array<Record<string, unknown>>;
-          inbounds.forEach((inbound, index) => { inbound.listen_port = ports[index]; });
-          core = await this.launch(JSON.stringify(config), ports, signal);
+          const skippedById = new Map((built.skipped ?? []).map((item) => [item.nodeId, item.error]));
+          chunk.forEach((node, offset) => {
+            const skipError = skippedById.get(node.id);
+            if (skipError !== undefined) {
+              emit(index + offset, failed(kind, node.id, skipError));
+            } else {
+              runnable.push({ node, offset });
+            }
+          });
+          if (!runnable.length) continue;
+          ports = await allocateProbePorts(runnable.length);
+          signal.throwIfAborted();
+          const inbounds = built.config.inbounds as Array<Record<string, unknown>>;
+          inbounds.forEach((inbound, idx) => { inbound.listen_port = ports[idx]; });
+          core = await this.launch(JSON.stringify(built.config), ports, signal);
           await waitForCore(core, async (readySignal) => {
             const ready = await Promise.all(ports.map((port) => portReady(port, readySignal)));
             return ready.every(Boolean);
           }, signal);
         } catch (error) {
           await core?.stop();
-          if (!signal.aborted) chunk.forEach((node, offset) => emit(index + offset, failed(kind, node.id, error)));
+          if (!signal.aborted) {
+            const targets = runnable.length ? runnable : chunk.map((node, offset) => ({ node, offset }));
+            targets.forEach(({ node, offset }) => emit(index + offset, failed(kind, node.id, error)));
+          }
           continue;
         }
         try {
-          await this.pool(chunk, concurrency, signal, (offset, result) => emit(index + offset, result), kind,
-            (node, offset) => throughProxy(kind, node.id, ports[offset], url, timeoutMs, signal));
+          await this.pool(runnable.map(({ node }) => node), concurrency, signal,
+            (runIdx, result) => emit(index + runnable[runIdx].offset, result), kind,
+            (node, runIdx) => throughProxy(kind, node.id, ports[runIdx], url, timeoutMs, signal));
         } finally {
           await core.stop();
         }

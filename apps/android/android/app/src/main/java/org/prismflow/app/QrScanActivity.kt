@@ -73,12 +73,14 @@ class QrScanActivity : AppCompatActivity() {
         const val EXTRA_MODE = "mode"
         const val EXTRA_LANGUAGE = "language"
         const val EXTRA_QR_RESULT = "qrResult"
+        private const val STATE_PENDING_GALLERY_URI = "pendingGalleryUri"
     }
 
     private val executor = Executors.newSingleThreadExecutor()
     private val finished = AtomicBoolean(false)
     private var analysis: ImageAnalysis? = null
     private var galleryOnly = false
+    private var pendingGalleryUri: Uri? = null
     @Volatile private var galleryActive = false
     private lateinit var labels: Context
 
@@ -93,24 +95,36 @@ class QrScanActivity : AppCompatActivity() {
 
     private val galleryPicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri == null) {
+            pendingGalleryUri = null
             galleryActive = false
             if (galleryOnly) finish()
         } else {
-            galleryActive = true
-            executor.execute {
-                val text = decodeImageUri(uri)
-                runOnUiThread {
-                    galleryActive = false
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    if (!text.isNullOrBlank()) {
-                        completeScan(text)
-                    } else {
-                        toast(R.string.qr_not_found)
-                        if (galleryOnly) finish()
-                    }
+            decodeGalleryUri(uri)
+        }
+    }
+
+    private fun decodeGalleryUri(uri: Uri) {
+        pendingGalleryUri = uri
+        galleryActive = true
+        executor.execute {
+            val text = decodeImageUri(uri)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                pendingGalleryUri = null
+                galleryActive = false
+                if (!text.isNullOrBlank()) {
+                    completeScan(text)
+                } else {
+                    toast(R.string.qr_not_found)
+                    if (galleryOnly) finish()
                 }
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        pendingGalleryUri?.let { outState.putString(STATE_PENDING_GALLERY_URI, it.toString()) }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -173,7 +187,11 @@ class QrScanActivity : AppCompatActivity() {
             addView(viewfinder, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         })
 
-        if (galleryOnly) {
+        val restoredUri = savedInstanceState?.getString(STATE_PENDING_GALLERY_URI)?.let(Uri::parse)
+        if (restoredUri != null) {
+            if (!galleryOnly) startCamera(preview, torch)
+            decodeGalleryUri(restoredUri)
+        } else if (galleryOnly) {
             if (savedInstanceState == null) window.decorView.post { openGallery() }
         } else {
             startCamera(preview, torch)

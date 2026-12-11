@@ -1,12 +1,11 @@
-import { execFile } from 'node:child_process';
+import { runPowerShell } from './windowsShell';
 import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 import type { SystemProxyMode } from '@prismflow/core';
 import { isMissing, writeAtomic } from './stateStore';
 
 type Command = (script: string) => Promise<string>;
-const names = ['ProxyServer', 'ProxyOverride', 'ProxyEnable'] as const;
+const names = ['ProxyServer', 'ProxyOverride', 'ProxyEnable', 'AutoConfigURL'] as const;
 type ProxyValues = Partial<Record<typeof names[number], string | number>>;
 const registry = String.raw`Software\Microsoft\Windows\CurrentVersion\Internet Settings`;
 const quote = (value: string) => "'" + value.replaceAll("'", "''") + "'";
@@ -16,7 +15,7 @@ const openKey = (write: boolean) =>
 export const readProxyScript = `${openKey(false)}
 $values = @{}
 try {
-  foreach ($name in @('ProxyEnable','ProxyServer','ProxyOverride')) {
+  foreach ($name in @('ProxyEnable','ProxyServer','ProxyOverride','AutoConfigURL')) {
     if ($key.GetValueNames() -contains $name) {
       $values[$name] = $key.GetValue($name)
     }
@@ -51,7 +50,7 @@ export function writeProxyScript(values: ProxyValues, restore = false): string {
     const value = values[name];
     const key = quote(name);
     if (value === undefined) {
-      if (restore) changes.push(`$key.DeleteValue(${key}, $false)`);
+      if (restore || name === 'AutoConfigURL') changes.push(`$key.DeleteValue(${key}, $false)`);
     } else if (name === 'ProxyEnable') {
       if (typeof value !== 'number' || !Number.isSafeInteger(value)) throw new Error('Invalid ProxyEnable value');
       changes.push(`$key.SetValue(${key}, ${value}, 'DWord')`);
@@ -62,13 +61,6 @@ export function writeProxyScript(values: ProxyValues, restore = false): string {
     }
   }
   return [openKey(true), 'try {', ...changes, '} finally { $key.Dispose() }', notify].join('\n');
-}
-
-export async function runPowerShell(script: string): Promise<string> {
-  const encoded = Buffer.from("$ErrorActionPreference = 'Stop'\n[Console]::OutputEncoding = [Text.Encoding]::UTF8\n" + script, 'utf16le').toString('base64');
-  const { stdout } = await promisify(execFile)('powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], { windowsHide: true, timeout: 60_000 });
-  return stdout;
 }
 
 export class WindowsSystemProxy {

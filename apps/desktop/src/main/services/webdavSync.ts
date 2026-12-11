@@ -131,6 +131,8 @@ export async function uploadWebDav(config: WebDavSyncConfig, payload: string): P
   const { endpoint, headers } = connection(config);
   const segments = remoteSegments(config.remotePath);
   requireJson(payload);
+  const payloadBytes = Buffer.byteLength(payload, 'utf8');
+  if (payloadBytes > MAX_DOWNLOAD_BYTES) throw new Error('WebDAV upload exceeds 16 MB');
   const signal = AbortSignal.timeout(TIMEOUT_MS);
   for (let depth = 1; depth < segments.length; depth++) {
     try {
@@ -142,7 +144,7 @@ export async function uploadWebDav(config: WebDavSyncConfig, payload: string): P
   const status = await requestStatus(remoteUrl(endpoint, segments), 'PUT', {
     ...headers,
     'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': String(Buffer.byteLength(payload, 'utf8')),
+    'Content-Length': String(payloadBytes),
   }, signal, payload);
   if (!successful(status)) throw new Error(`WebDAV server returned HTTP ${status}`);
   return { ok: true, syncedAt: Date.now() };

@@ -176,6 +176,29 @@ describe('parseSubscriptionContent', () => {
     ]);
   });
 
+  it('preserves sing-box TLS public-key pins and WebSocket early data while rejecting Clash leaf cert pins', () => {
+    const pin = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+    const sb = parseSubscriptionContent(JSON.stringify({
+      outbounds: [{
+        type: 'vless', tag: 'Pinned WS', server: 'example.com', server_port: 443, uuid,
+        tls: { enabled: true, server_name: 'tls.example.com', insecure: true, certificate_public_key_sha256: [pin] },
+        transport: { type: 'ws', path: '/ws', max_early_data: 2048, early_data_header_name: 'Sec-WebSocket-Protocol' },
+      }],
+    }));
+    expect(sb.errors).toEqual([]);
+    expect(sb.nodes).toMatchObject([{
+      tls: { enabled: true, insecure: true, certificatePublicKeySha256: [pin] },
+      transport: { type: 'ws', path: '/ws', maxEarlyData: 2048, earlyDataHeaderName: 'Sec-WebSocket-Protocol' },
+    }]);
+
+    const clashPinned = parseSubscriptionContent([
+      'proxies:',
+      '  - {name: Pinned, type: hysteria2, server: hy2.example.com, port: 443, password: fake, skip-cert-verify: true, fingerprint: abcdef}',
+    ].join('\n'));
+    expect(clashPinned.nodes).toEqual([]);
+    expect(clashPinned.errors).toEqual(['proxies[1]: TLS certificate pinning (fingerprint) is unsupported by sing-box']);
+  });
+
   it('returns actionable errors for malformed structured subscriptions and unknown input', () => {
     expect(parseSubscriptionContent('proxies: [')).toMatchObject({ format: 'clash-yaml', nodes: [], errors: [expect.any(String)] });
     expect(parseSubscriptionContent('{"outbounds":null}')).toEqual({ format: 'sing-box-json', nodes: [], errors: ['outbounds must be an array'] });

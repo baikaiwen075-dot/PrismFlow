@@ -1,6 +1,6 @@
 import { useState, type FormEvent, type ReactNode } from 'react'
 import { ArrowDown, ArrowUp, Pencil, Plus, Trash2 } from 'lucide-react'
-import { createDefaultScenarioRules, isValidHttpsUrl, type RouteTarget, type ScenarioRule } from '@prismflow/core'
+import { createDefaultScenarioRules, isValidRuleSetUrl, type RouteTarget, type ScenarioRule } from '@prismflow/core'
 import { Button, Confirm, Empty, Field, Modal, Switch } from '../components/ui'
 import type { Message, Translate } from '../i18n'
 import { id, validRuleValues } from '../model'
@@ -62,7 +62,7 @@ function ScenarioEditor({ scenario, onClose }: { scenario: ScenarioRule; onClose
     const name = String(data.get('name') ?? '').trim()
     const ruleSetUrls = String(data.get('urls') ?? '').split('\n').map((value) => value.trim()).filter(Boolean)
     const extraDomainSuffixes = String(data.get('domains') ?? '').split(/[\n,]/).map((value) => value.trim()).filter(Boolean)
-    if (!ruleSetUrls.every(isValidHttpsUrl)) return setInvalid('invalidScenarioUrl')
+    if (!ruleSetUrls.every(isValidRuleSetUrl)) return setInvalid('invalidRuleSetUrl')
     if (extraDomainSuffixes.length && !validRuleValues(extraDomainSuffixes, 'domain_suffix')) return setInvalid('invalidScenarioDomains')
     if (!name || (!ruleSetUrls.length && !extraDomainSuffixes.length)) return setInvalid('invalidScenario')
     const next: ScenarioRule = { ...scenario, name, ruleSetUrls, extraDomainSuffixes: extraDomainSuffixes.length ? extraDomainSuffixes : undefined,

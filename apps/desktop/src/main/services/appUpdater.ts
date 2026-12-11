@@ -12,6 +12,7 @@ import {
 } from '@prismflow/core';
 import { desktopFetch, type DesktopFetch } from './networkClient';
 import { checkAppUpdate } from './updateChecker';
+import { psString, windowsShell } from './windowsShell';
 
 export type WindowsInstallMode = 'nsis' | 'portable';
 
@@ -26,10 +27,6 @@ export async function sha256File(filePath: string): Promise<string> {
   return hash.digest('hex');
 }
 
-function psBase64(value: string): string {
-  return `[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(value, 'utf8').toString('base64')}'))`;
-}
-
 export function buildWindowsUpdateScript(options: {
   mode: WindowsInstallMode;
   pid: number;
@@ -41,13 +38,16 @@ export function buildWindowsUpdateScript(options: {
   const common = [
     '$ErrorActionPreference = "Stop"',
     `$pidToWait = ${Math.max(1, Math.floor(options.pid))}`,
-    `$artifact = ${psBase64(options.artifactPath)}`,
-    `$execPath = ${psBase64(options.execPath)}`,
-    `$appDir = ${psBase64(appDir)}`,
-    `$workDir = ${psBase64(options.workDir)}`,
-    'for ($i = 0; $i -lt 100; $i++) {',
+    `$artifact = ${psString(options.artifactPath)}`,
+    `$execPath = ${psString(options.execPath)}`,
+    `$appDir = ${psString(appDir)}`,
+    `$workDir = ${psString(options.workDir)}`,
+    'for ($i = 0; $i -lt 240; $i++) {',
     '  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }',
     '  Start-Sleep -Milliseconds 250',
+    '}',
+    'if (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {',
+    '  throw "Previous PrismFlow process did not exit in time"',
     '}',
     'Start-Sleep -Milliseconds 300',
   ];
@@ -70,13 +70,31 @@ export function buildWindowsUpdateScript(options: {
 
   return [
     ...common,
+    '$backupDir = Join-Path $workDir "backup"',
     'try {',
     '  $extractDir = Join-Path $workDir "extracted"',
     '  Expand-Archive -LiteralPath $artifact -DestinationPath $extractDir -Force',
     '  $sourceRoot = $extractDir',
     '  $exe = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter "PrismFlow.exe" -File | Select-Object -First 1',
     '  if ($exe) { $sourceRoot = $exe.DirectoryName }',
-    '  Copy-Item -Path (Join-Path $sourceRoot "*") -Destination $appDir -Recurse -Force',
+    '  New-Item -ItemType Directory -Path $backupDir -Force | Out-Null',
+    '  $entries = @(Get-ChildItem -LiteralPath $sourceRoot -Force)',
+    '  foreach ($entry in $entries) {',
+    '    $existing = Join-Path $appDir $entry.Name',
+    '    if (Test-Path -LiteralPath $existing) {',
+    '      Copy-Item -LiteralPath $existing -Destination $backupDir -Recurse -Force',
+    '    }',
+    '  }',
+    '  try {',
+    '    foreach ($entry in $entries) {',
+    '      Copy-Item -LiteralPath $entry.FullName -Destination $appDir -Recurse -Force',
+    '    }',
+    '  } catch {',
+    '    foreach ($saved in @(Get-ChildItem -LiteralPath $backupDir -Force -ErrorAction SilentlyContinue)) {',
+    '      Copy-Item -LiteralPath $saved.FullName -Destination $appDir -Recurse -Force -ErrorAction SilentlyContinue',
+    '    }',
+    '    throw',
+    '  }',
     '  if (Test-Path -LiteralPath $execPath) {',
     '    Start-Process -FilePath $execPath -WorkingDirectory $appDir',
     '  }',
@@ -165,24 +183,26 @@ export async function downloadAndInstallAppUpdate(options: {
     await pipeline(Readable.from(response.body), meter, createWriteStream(artifactPath), { signal: downloadSignal });
 
     const checksumAsset = release.assets.find(({ name }) => name === 'SHA256SUMS.txt');
-    if (checksumAsset) {
-      emit({ stage: 'verifying', receivedBytes, totalBytes });
-      const sumResponse = await fetcher(checksumAsset.downloadUrl, {
-        headers,
-        signal: AbortSignal.any([AbortSignal.timeout(30_000), ...(options.signal ? [options.signal] : [])]),
-        httpsOnly: true,
-      });
-      if (!sumResponse.ok) {
-        await sumResponse.body?.cancel();
-        throw new Error(`Could not fetch SHA256SUMS.txt (HTTP ${sumResponse.status})`);
-      }
-      const expected = parseSha256Sums(await sumResponse.text()).get(asset.name);
-      if (expected) {
-        const actual = await sha256File(artifactPath);
-        if (actual !== expected) {
-          throw new Error('Downloaded update failed SHA-256 verification');
-        }
-      }
+    if (!checksumAsset) {
+      throw new Error('Release is missing SHA256SUMS.txt for SHA-256 verification');
+    }
+    emit({ stage: 'verifying', receivedBytes, totalBytes });
+    const sumResponse = await fetcher(checksumAsset.downloadUrl, {
+      headers,
+      signal: AbortSignal.any([AbortSignal.timeout(30_000), ...(options.signal ? [options.signal] : [])]),
+      httpsOnly: true,
+    });
+    if (!sumResponse.ok) {
+      await sumResponse.body?.cancel();
+      throw new Error(`Could not fetch SHA256SUMS.txt (HTTP ${sumResponse.status})`);
+    }
+    const expected = parseSha256Sums(await sumResponse.text()).get(asset.name);
+    if (!expected) {
+      throw new Error(`SHA256SUMS.txt is missing an entry for ${asset.name}`);
+    }
+    const actual = await sha256File(artifactPath);
+    if (actual !== expected) {
+      throw new Error('Downloaded update failed SHA-256 verification');
     }
 
     emit({ stage: 'installing', receivedBytes, totalBytes });
@@ -196,9 +216,10 @@ export async function downloadAndInstallAppUpdate(options: {
     });
     await writeFile(scriptPath, script, 'utf8');
 
-    const child = spawn('powershell.exe', [
+    const shell = windowsShell();
+    const child = spawn(shell.executable, [
       '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', scriptPath,
-    ], { detached: true, stdio: 'ignore', windowsHide: true });
+    ], { cwd: shell.cwd, detached: true, stdio: 'ignore', windowsHide: true });
     child.unref();
     handedOff = true;
 

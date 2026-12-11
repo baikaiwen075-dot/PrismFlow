@@ -61,6 +61,15 @@ export function isValidHttpsUrl(url: unknown): url is string {
   }
 }
 
+export function isValidRuleSetUrl(url: unknown): url is string {
+  if (!isValidHttpsUrl(url) || url.includes('#')) return false;
+  try {
+    return new URL(url).pathname.toLowerCase().endsWith('.srs');
+  } catch {
+    return false;
+  }
+}
+
 export function geoRuleSetKey(pathname: string): string | undefined {
   const match = /(?:\/(geosite|geoip)-|\/geo\/(geosite|geoip)\/)([^/]+)\.srs$/i.exec(pathname);
   return match ? `${match[1] ?? match[2]}-${match[3]}`.toLowerCase() : undefined;
@@ -83,15 +92,36 @@ export function applyRuleSetMirror(url: string, mirrorPrefix?: string): string {
   return isValidHttpsUrl(mirrored) ? mirrored : url;
 }
 
-function isReleaseUrl(url: unknown, prefix: string): url is string {
-  return isValidHttpsUrl(url) && url.startsWith(prefix) && new URL(url).href.startsWith(prefix);
+function isReleaseUrl(url: unknown, repo: string, suffix: string): url is string {
+  if (!isValidHttpsUrl(url)) return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'github.com' || parsed.port) return false;
+    const [owner, name] = repo.split('/');
+    const parts = parsed.pathname.split('/');
+    if (parts.length < 5) return false;
+    if (parts[1].toLowerCase() !== owner.toLowerCase() || parts[2].toLowerCase() !== name.toLowerCase()) return false;
+    const rest = '/' + parts.slice(3).join('/');
+    if (!rest.startsWith(suffix)) return false;
+    // Reject un-normalized or percent-encoded dot segments in the release path.
+    const rawPath = url.slice(8).replace(/^[^/?#]*/, '').split(/[?#]/, 1)[0];
+    return !rawPath.split('/').some((part) => {
+      try {
+        const decoded = decodeURIComponent(part);
+        return decoded === '.' || decoded === '..';
+      } catch {
+        return true;
+      }
+    });
+  } catch {
+    return false;
+  }
 }
 
 export function parseGithubRelease(json: unknown, currentVersion: string, repo: string): UpdateCheckResult {
   if (!isValidGithubRepo(repo)) throw new Error('Invalid GitHub repository');
-  const prefix = `https://github.com/${repo}/releases/`;
   const release = json as Record<string, unknown> | null;
-  if (typeof release?.tag_name !== 'string' || !isReleaseUrl(release.html_url, prefix)) {
+  if (typeof release?.tag_name !== 'string' || !isReleaseUrl(release.html_url, repo, '/releases/')) {
     throw new Error('Invalid GitHub release');
   }
   const latestVersion = release.tag_name.replace(/^v/, '');
@@ -105,7 +135,7 @@ export function parseGithubRelease(json: unknown, currentVersion: string, repo: 
       const asset = value as Record<string, unknown> | null;
       if (typeof asset?.name !== 'string' || typeof asset.size !== 'number' ||
         !Number.isSafeInteger(asset.size) || asset.size < 0 ||
-        !isReleaseUrl(asset.browser_download_url, prefix + 'download/')) return [];
+        !isReleaseUrl(asset.browser_download_url, repo, '/releases/download/')) return [];
       return [{ name: asset.name, size: asset.size, downloadUrl: asset.browser_download_url }];
     }),
   };
@@ -116,8 +146,8 @@ export function selectAppUpdateAsset(
   options: { platform: 'windows' | 'android'; arch?: string; installMode?: 'nsis' | 'portable' },
 ): ReleaseAssetInfo | undefined {
   if (options.platform === 'android') {
-    const apks = assets.filter(({ name }) => name.toLowerCase().endsWith('.apk'));
-    return apks.find(({ name }) => !name.toLowerCase().includes('debug')) ?? apks[0];
+    const apks = assets.filter(({ name }) => name.toLowerCase().endsWith('.apk') && !name.toLowerCase().includes('debug'));
+    return apks[0];
   }
   const arch = (options.arch || 'x64').toLowerCase();
   const ext = options.installMode === 'portable' ? '.zip' : '.exe';

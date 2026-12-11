@@ -139,6 +139,16 @@ describe('proxy share links', () => {
       .toMatchObject({ protocol: 'hysteria2', upMbps: 50, downMbps: 200 });
   });
 
+  it('rejects Hysteria2 URIs with pinSHA256 instead of silently dropping certificate pinning', () => {
+    const uri = 'hy2://mock-pass@example.com:443?insecure=1&pinSHA256=AA:BB:CC:DD#PinnedHY2';
+    expect(parseProxyUri(uri)).toBeNull();
+    const batch = parseProxyUris(uri);
+    expect(batch.nodes).toEqual([]);
+    expect(batch.errors).toEqual([{
+      line: 1, raw: uri, reason: 'Hysteria2 certificate pinning (pinSHA256) is unsupported by sing-box',
+    }]);
+  });
+
   it('imports TUIC congestion control and UDP relay aliases', () => {
     expect(parseProxyUri(`tuic://${uuid}:mock-pass@example.com?cc=reno&udp-relay-mode=quic`))
       .toMatchObject({ protocol: 'tuic', congestionControl: 'reno', udpRelayMode: 'quic' });

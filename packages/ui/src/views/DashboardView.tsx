@@ -63,7 +63,7 @@ export function DashboardView({ openNodes }: { openNodes: () => void }) {
         <span className="bento-tile-label">{t(status.running ? 'connected' : 'disconnected')}</span>
         <strong className="bento-tile-title">{active?.name ?? t('noNode')}</strong>
         <div className="bento-tile-control">
-          {active ? <ConnectButton large /> : <Button className="primary pill-btn" onClick={openNodes}>{t('selectNode')}<ChevronRight size={15} /></Button>}
+          {active || status.running || status.connecting ? <ConnectButton large /> : <Button className="primary pill-btn" onClick={openNodes}>{t('selectNode')}<ChevronRight size={15} /></Button>}
         </div>
       </section>
 

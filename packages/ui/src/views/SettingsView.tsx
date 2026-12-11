@@ -32,8 +32,8 @@ export function SettingsView() {
   useEffect(() => {
     let mounted = true
     const failed = () => { if (mounted) setPlatformProblem(true) }
+    void bridge.getCoreVersion().then((version) => { if (mounted) setCoreVersion(version) }, failed)
     if (windows) {
-      void bridge.getCoreVersion().then((version) => { if (mounted) setCoreVersion(version) }, failed)
       void bridge.checkAdminPrivileges().then((admin) => { if (mounted) setAdmin(admin) }, failed)
     }
     if (android) void bridge.getInstalledApps().then((apps) => { if (mounted) setApps(apps) }, failed)
@@ -71,7 +71,8 @@ export function SettingsView() {
     if (!validUrlTestInterval(candidate.ruleSetUrlTestInterval)) { report(new UiError('invalidUrlTestInterval')); return }
     if (!validSettings(candidate)) { report(new UiError('invalidSettings')); return }
     if (await changeSettings(next)) {
-      setPatch({})
+      setPatch((current) => Object.fromEntries(Object.entries(current).filter(([key, value]) =>
+        !Object.is(value, patch[key as keyof AppSettings]))))
       setNotice({ key: 'saved' })
     }
   }

@@ -5,7 +5,7 @@ const config: CapacitorConfig = {
   appName: 'PrismFlow',
   webDir: '../../packages/ui/dist',
   server: { androidScheme: 'https' },
-  android: { allowMixedContent: false },
+  android: { allowMixedContent: false, minWebViewVersion: 87 },
 }
 
 export default config

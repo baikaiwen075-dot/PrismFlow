@@ -52,14 +52,27 @@ function readTls(data: Data, clash: boolean, implicit: boolean): TlsSettings | u
   const realityEnabled = Boolean(publicKey) && boolean(reality?.enabled) !== false;
   const tlsEnabled = boolean(clash ? data.tls : tls?.enabled);
   const enabled = tlsEnabled ?? (implicit || realityEnabled);
+  const insecure = boolean(clash ? data['skip-cert-verify'] : tls?.insecure);
+  if (clash && string(data.fingerprint)) {
+    throw new InvalidSubscriptionNode('TLS certificate pinning (fingerprint) is unsupported by sing-box');
+  }
+  const rawPubKeyPins = !clash ? tls?.certificate_public_key_sha256 : undefined;
+  const certificatePublicKeySha256 = rawPubKeyPins !== undefined ? strings(rawPubKeyPins) : undefined;
+  if (rawPubKeyPins !== undefined && !certificatePublicKeySha256?.length) {
+    throw new InvalidSubscriptionNode('Invalid TLS certificate_public_key_sha256');
+  }
+  if (!clash && insecure && (strings(tls?.certificate)?.length || string(tls?.certificate_path))) {
+    throw new InvalidSubscriptionNode('Custom TLS certificate pinning with insecure is unsupported');
+  }
   if (!enabled && !tls && tlsEnabled === undefined) return undefined;
   return {
     enabled,
     serverName: string(clash ? data.servername ?? data.sni : tls?.server_name),
-    insecure: boolean(clash ? data['skip-cert-verify'] : tls?.insecure),
+    insecure,
     alpn: strings(clash ? data.alpn : tls?.alpn),
     fingerprint: string(clash ? data['client-fingerprint'] : (utls?.enabled === false ? undefined : utls?.fingerprint)),
     disableSni: boolean(clash ? data['disable-sni'] : tls?.disable_sni),
+    ...(certificatePublicKeySha256 ? { certificatePublicKeySha256 } : {}),
     reality: enabled && publicKey && realityEnabled
       ? { publicKey, shortId: string(clash ? reality?.['short-id'] : reality?.short_id) }
       : undefined,
@@ -86,6 +99,12 @@ function readTransport(data: Data, clash: boolean): TransportSettings | undefine
     }),
   );
   const hostHeader = Object.entries(headers).find(([key]) => key.toLowerCase() === 'host')?.[1];
+  const maxEarlyData = type === 'ws'
+    ? integer(clash ? options?.['max-early-data'] : options?.max_early_data)
+    : undefined;
+  const earlyDataHeaderName = type === 'ws'
+    ? string(clash ? options?.['early-data-header-name'] : options?.early_data_header_name)
+    : undefined;
   return {
     type,
     path: string(Array.isArray(options?.path) ? options.path[0] : options?.path)
@@ -93,6 +112,8 @@ function readTransport(data: Data, clash: boolean): TransportSettings | undefine
     host: strings(options?.host)?.join(',') ?? hostHeader,
     serviceName: string(clash ? options?.['grpc-service-name'] ?? data['grpc-service-name'] : options?.service_name),
     headers: Object.keys(headers).length > 0 ? headers : undefined,
+    ...(maxEarlyData !== undefined && maxEarlyData > 0 ? { maxEarlyData } : {}),
+    ...(earlyDataHeaderName ? { earlyDataHeaderName } : {}),
   };
 }
 

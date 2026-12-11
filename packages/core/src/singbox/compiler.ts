@@ -2,7 +2,7 @@ import type {
   CoreEngineAdapter, ProbeBatchConfigOptions, ProbeBatchConfigResult, RoutingRule,
   ProxyNode, RouteTarget, SingBoxConfigOptions,
 } from '../types.js';
-import { applyRuleSetMirror, geoRuleSetKey, isValidHttpsUrl, resolveRuleSetSourceUrl } from '../utils/semver.js';
+import { applyRuleSetMirror, geoRuleSetKey, isValidRuleSetUrl, resolveRuleSetSourceUrl } from '../utils/semver.js';
 import { buildDnsConfig, DIRECT_DNS_RESOLVER, LAN_DOMAINS } from './dns.js';
 import { buildOutboundFromNode, buildWireGuardEndpoint, isUsableSecondaryNode } from './outbound.js';
 
@@ -72,7 +72,7 @@ function createRouteTargets(
       const outbound = buildOutboundFromNode(candidate, tag, {
         hysteria2DefaultUpMbps: settings.hysteria2DefaultUpMbps,
         hysteria2DefaultDownMbps: settings.hysteria2DefaultDownMbps,
-      });
+      }, schema);
       if (!outbound) throw new Error('Unsupported proxy protocol');
       outbounds.push(outbound);
     }
@@ -97,7 +97,7 @@ function createRouteTargets(
       let tag: string | undefined;
       if (candidate) {
         try {
-          if (isUsableSecondaryNode(candidate.node)) {
+          if (isUsableSecondaryNode(candidate.node, schema)) {
             addNode(candidate.node, candidate.tag);
             tag = candidate.tag;
           }
@@ -178,9 +178,9 @@ function buildRouting(
     const tags = new Set<string>();
     if (!Array.isArray(urls)) return [];
     for (const input of urls) {
-      if (!isValidHttpsUrl(input)) continue;
+      if (!isValidRuleSetUrl(input)) continue;
       const source = new URL(input);
-      if (!source.pathname.toLowerCase().endsWith('.srs') || source.hash || (match && !match(source))) continue;
+      if (match && !match(source)) continue;
       const url = applyRuleSetMirror(resolveRuleSetSourceUrl(source.href, settings.ruleSetSource), settings.ruleSetMirrorPrefix);
       let entry = ruleSets.get(url);
       if (!entry) {
@@ -303,19 +303,26 @@ export function buildProbeBatchConfig({
   const inbounds: Array<Record<string, unknown>> = [];
   const rules: Array<Record<string, unknown>> = [];
   const inboundTags: string[] = [];
-  const portMap = nodes.map((node, index) => {
+  const portMap: ProbeBatchConfigResult['portMap'] = [];
+  const skipped: NonNullable<ProbeBatchConfigResult['skipped']> = [];
+  nodes.forEach((node, index) => {
     const port = startPort + index;
     const tag = `probe-node-${index + 1}`;
     const inbound = `probe-in-${index + 1}`;
+    try {
+      if (node.protocol === 'wireguard' && (modern || node.persistentKeepaliveInterval)) {
+        endpoints.push(buildWireGuardEndpoint(node, tag));
+      } else {
+        outbounds.push(buildOutboundFromNode(node, tag, { hysteria2DefaultUpMbps, hysteria2DefaultDownMbps }, schema));
+      }
+    } catch (error) {
+      skipped.push({ nodeId: node.id, error: error instanceof Error ? error.message : 'Unsupported node configuration' });
+      return;
+    }
     inboundTags.push(inbound);
     inbounds.push(mixedInbound(inbound, port));
-    if (node.protocol === 'wireguard' && (modern || node.persistentKeepaliveInterval)) {
-      endpoints.push(buildWireGuardEndpoint(node, tag));
-    } else {
-      outbounds.push(buildOutboundFromNode(node, tag, { hysteria2DefaultUpMbps, hysteria2DefaultDownMbps }));
-    }
     rules.push({ inbound, ...routeTo(tag) });
-    return { nodeId: node.id, port, tag };
+    portMap.push({ nodeId: node.id, port, tag });
   });
   if (modern) {
     if (inboundTags.length) rules.push({ inbound: inboundTags, invert: true, action: 'reject' });
@@ -332,6 +339,7 @@ export function buildProbeBatchConfig({
       route: { rules, ...(modern ? { default_domain_resolver: 'dns-local' } : { final: 'probe-block' }) },
     },
     portMap,
+    ...(skipped.length ? { skipped } : {}),
   };
 }
 

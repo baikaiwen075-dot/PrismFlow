@@ -2,6 +2,7 @@ import { expect, it, vi } from 'vitest';
 import {
   acquireInstanceLock, buildRelaunchAsAdminCommand, hasElevatedTakeoverFlag, shouldYieldToElevatedInstance,
 } from '../main/services/elevation';
+import { windowsShell } from '../main/services/windowsShell';
 
 it('detects an elevated launch or exact takeover flag only when the primary is non-admin', () => {
   expect(hasElevatedTakeoverFlag(['app', '--takeover-elevated'])).toBe(true);
@@ -25,7 +26,7 @@ it('does not retry the lock for ordinary launches or when the retry deadline pas
   await expect(acquireInstanceLock(request, { elevated: false, takeoverElevated: false })).resolves.toBe(false);
   expect(request).toHaveBeenCalledTimes(1);
 
-  const now = vi.spyOn(performance, 'now').mockReturnValueOnce(0).mockReturnValue(3000);
+  const now = vi.spyOn(performance, 'now').mockReturnValueOnce(0).mockReturnValue(15_000);
   try {
     request.mockClear();
     await expect(acquireInstanceLock(request, { elevated: false, takeoverElevated: true })).resolves.toBe(false);
@@ -35,15 +36,32 @@ it('does not retry the lock for ordinary launches or when the retry deadline pas
   }
 });
 
-it('quotes executable, working directory and arguments for a single RunAs invocation', () => {
+it('encodes executable, working directory and arguments safely including curly quotes and brackets', () => {
+  const exec = "C:\\Program Files\\O’Brien [v1]\\PrismFlow.exe";
+  const cwd = "C:\\O'Brien\\desktop [test]";
   const command = buildRelaunchAsAdminCommand(
-    "C:\\Program Files\\O'Brien\\PrismFlow.exe",
-    ['.', '--arg=a"b', "literal'$(ignored)", 'C:\\with space\\', '', '--takeover-elevated'],
-    "C:\\O'Brien\\desktop",
+    exec,
+    ['.', '--arg=a"b', "literal’$(ignored)", 'C:\\with space\\', '', '--takeover-elevated'],
+    cwd,
   );
-  expect(command).toBe(
-    "Start-Process -Verb RunAs -FilePath 'C:\\Program Files\\O''Brien\\PrismFlow.exe'" +
-    " -WorkingDirectory 'C:\\O''Brien\\desktop'" +
-    " -ArgumentList '\".\" \"--arg=a\\\"b\" \"literal''$(ignored)\" \"C:\\with space\\\\\" \"\" \"--takeover-elevated\"'",
-  );
+  expect(command).toContain('Start-Process -Verb RunAs -FilePath ');
+  expect(command).not.toContain('O’Brien');
+  const encoded = [...command.matchAll(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/g)]
+    .map((match) => Buffer.from(match[1], 'base64').toString('utf8'));
+  expect(encoded).toEqual([
+    exec,
+    cwd,
+    '"." "--arg=a\\"b" "literal’$(ignored)" "C:\\with space\\\\" "" "--takeover-elevated"',
+  ]);
+});
+
+it('resolves an absolute Windows PowerShell executable and trusted working directory', () => {
+  expect(windowsShell('D:\\Windows')).toEqual({
+    executable: 'D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+    cwd: 'D:\\Windows\\System32\\WindowsPowerShell\\v1.0',
+  });
+  expect(windowsShell('relative\\path')).toEqual({
+    executable: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+    cwd: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0',
+  });
 });

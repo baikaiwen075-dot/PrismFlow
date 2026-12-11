@@ -72,7 +72,7 @@ function RuleEditor({ rule, onClose }: { rule: RoutingRule; onClose: () => void 
 }
 
 export function RulesView() {
-  const { state, t, busy, changeSettings, changeRules } = usePrism()
+  const { state, t, platform, busy, changeSettings, changeRules } = usePrism()
   const [editor, setEditor] = useState<RoutingRule>()
   const [remove, setRemove] = useState<RoutingRule>()
   const rules = [...state.rules].sort((left, right) => left.priority - right.priority)
@@ -99,7 +99,10 @@ export function RulesView() {
         disabled={busy} onChange={(value) => void changeSettings({ [key]: value })} />)}
       <Switch label={t('blockWebRtcStun')} checked={state.settings.blockWebRtcStun !== false} disabled={busy}
         onChange={(blockWebRtcStun) => void changeSettings({ blockWebRtcStun })} />
-    </div></Panel>
+    </div>
+      {platform === 'windows' && state.settings.blockWebRtcStun !== false && !state.settings.tunEnabled &&
+        <p className="muted settings-note">{t('stunTunHint')}</p>}
+    </Panel>
     <RuleSetManager />
     <ScenarioRouting />
     <section className="card rules-panel">

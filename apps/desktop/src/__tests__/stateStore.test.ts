@@ -34,11 +34,11 @@ describe('StateStore', () => {
     expect((await new StateStore(path).load()).settings).toEqual({ ...state.settings, mixedPort: 9999 });
   });
 
-  it('upgrades legacy state in memory and fills empty scenario lists with disabled defaults', async () => {
+  it('upgrades legacy state in memory and preserves explicit user deletions after migration', async () => {
     const path = await temporaryDirectory();
     const store = new StateStore(path);
     const state = createInitialState();
-    const legacy = JSON.stringify({ ...state, scenarios: undefined, activeNodeId: 'legacy-node',
+    const legacy = JSON.stringify({ ...state, routingPresetVersion: undefined, scenarios: undefined, activeNodeId: 'legacy-node',
       settings: { mixedPort: 9999, perAppProxy: { mode: 'exclude' } } });
     await writeFile(join(path, 'state.json'), legacy);
     expect(await store.load()).toEqual({
@@ -46,15 +46,19 @@ describe('StateStore', () => {
       settings: { ...state.settings, mixedPort: 9999, perAppProxy: { mode: 'exclude', packages: [] } },
     });
     expect(await readFile(join(path, 'state.json'), 'utf8')).toBe(legacy);
-    await store.save({ ...state, scenarios: [] });
+    // Legacy state with empty scenario list gets defaults; migrated state preserves explicit deletions.
+    await writeFile(join(path, 'state.json'), JSON.stringify({ ...state, routingPresetVersion: undefined, scenarios: [] }));
     expect((await store.load()).scenarios).toEqual(state.scenarios);
+    await store.save({ ...state, scenarios: [] });
+    expect((await store.load()).scenarios).toEqual([]);
   });
 
   it('retains valid saved scenario edits alongside malformed entries', async () => {
     const path = await temporaryDirectory();
     const configured = { ...createDefaultScenarioRules()[0], enabled: true, target: { type: 'node', nodeId: 'saved-node' } };
     await writeFile(join(path, 'state.json'), JSON.stringify({
-      ...createInitialState(), scenarios: [null, configured, { ...configured, target: { type: 'group' } }],
+      ...createInitialState(), routingPresetVersion: undefined,
+      scenarios: [null, configured, { ...configured, target: { type: 'group' } }],
     }));
     expect((await new StateStore(path).load()).scenarios).toEqual([configured, ...createDefaultScenarioRules().slice(1)]);
   });

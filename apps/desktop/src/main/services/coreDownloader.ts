@@ -1,11 +1,11 @@
-import { createWriteStream } from 'node:fs';
+import { createWriteStream, existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { compareSemver, type CoreUpdateCheckResult } from '@prismflow/core';
 import { desktopFetch, type DesktopFetch } from './networkClient';
-import { runPowerShell } from './windowsSystemProxy';
+import { runPowerShell } from './windowsShell';
 
 interface Asset {
   name: string;
@@ -26,7 +26,7 @@ export async function checkCoreUpdate(
   fetcher: DesktopFetch = desktopFetch,
 ): Promise<CoreUpdateCheckResult> {
   const response = await fetcher('https://api.github.com/repos/SagerNet/sing-box/releases/latest', {
-    headers: { 'User-Agent': 'PrismFlow/0.1.5', Accept: 'application/vnd.github+json' },
+    headers: { 'User-Agent': 'PrismFlow/0.1.6', Accept: 'application/vnd.github+json' },
     redirect: 'error',
     signal: AbortSignal.any([AbortSignal.timeout(20_000), ...(signal ? [signal] : [])]),
   });
@@ -53,6 +53,7 @@ export async function checkCoreUpdate(
 export async function downloadCore(
   executable: string, version?: string, onProgress?: (received: number, total: number, bytesPerSecond: number) => void,
   signal?: AbortSignal, fetcher: DesktopFetch = desktopFetch, beforeReplace?: () => Promise<void>,
+  afterReplace?: () => Promise<void>,
 ): Promise<void> {
   if (process.platform !== 'win32') throw new Error('Core download is supported on Windows');
   if (version && !/^v?\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version)) throw new Error('Invalid sing-box version');
@@ -103,7 +104,25 @@ export async function downloadCore(
     if (!binary) throw new Error('sing-box.exe is missing from the archive');
     signal?.throwIfAborted();
     await beforeReplace?.();
-    await rename(join(binary.parentPath, binary.name), executable);
+    const candidate = join(binary.parentPath, binary.name);
+    const backup = `${executable}.bak`;
+    let backedUp = false;
+    await rm(backup, { force: true }).catch(() => {});
+    if (existsSync(executable)) {
+      await rename(executable, backup);
+      backedUp = true;
+    }
+    try {
+      await rename(candidate, executable);
+      await afterReplace?.();
+      if (backedUp) await rm(backup, { force: true }).catch(() => {});
+    } catch (error) {
+      if (backedUp && existsSync(backup)) {
+        await rm(executable, { force: true }).catch(() => {});
+        await rename(backup, executable).catch(() => {});
+      }
+      throw error;
+    }
   } finally {
     await rm(temporary, { recursive: true, force: true });
   }

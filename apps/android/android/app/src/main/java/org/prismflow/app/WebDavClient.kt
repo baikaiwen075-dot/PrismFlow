@@ -143,6 +143,8 @@ internal object WebDavClient {
         val connection = connection(config)
         val segments = pathSegments(config)
         requireJson(payload)
+        val bytes = payload.toByteArray(Charsets.UTF_8)
+        if (bytes.size > MAX_DOWNLOAD_BYTES) throw Failure("WebDAV upload exceeds 16 MB")
         for (depth in 1 until segments.size) {
             val parent = remoteUrl(connection.endpoint, segments.take(depth))
             try {
@@ -152,7 +154,7 @@ internal object WebDavClient {
                 // The final PUT determines whether the backup can be written.
             }
         }
-        request(connection, "PUT", remoteUrl(connection.endpoint, segments), payload.toRequestBody(jsonType)) {
+        request(connection, "PUT", remoteUrl(connection.endpoint, segments), bytes.toRequestBody(jsonType)) {
             if (!it.isSuccessful) throw Failure(statusMessage(it.code))
         }
         return JSObject().put("ok", true).put("syncedAt", System.currentTimeMillis())

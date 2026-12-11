@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  applyRuleSetMirror, compareSemver, isValidGithubRepo, isValidHttpsUrl, parseGithubRelease, parseSha256Sums,
+  applyRuleSetMirror, compareSemver, isValidGithubRepo, isValidHttpsUrl, isValidRuleSetUrl, parseGithubRelease, parseSha256Sums,
   resolveRuleSetSourceUrl, selectAppUpdateAsset,
 } from '../utils/semver.js';
 
@@ -36,6 +36,14 @@ describe('repository and HTTPS validation', () => {
       'https://user:pass@example.com', 'https://@example.com', 'https://example.com/bad%path', ' https://example.com', 42]) {
       expect(isValidHttpsUrl(value)).toBe(false);
     }
+  });
+
+  it('validates strict .srs rule-set URLs without fragments', () => {
+    expect(isValidRuleSetUrl('https://example.com/rules/geosite-ads.srs')).toBe(true);
+    expect(isValidRuleSetUrl('https://example.com/rules/geosite-ads.SRS?v=2')).toBe(true);
+    expect(isValidRuleSetUrl('https://example.com/rules/geosite-ads.json')).toBe(false);
+    expect(isValidRuleSetUrl('https://example.com/rules/geosite-ads.srs#frag')).toBe(false);
+    expect(isValidRuleSetUrl('http://example.com/rules/geosite-ads.srs')).toBe(false);
   });
 
   it('applies HTTPS mirror prefixes and ignores invalid ones', () => {
@@ -89,6 +97,24 @@ describe('parseGithubRelease', () => {
     expect(parseGithubRelease(release, '1.3.0', repo).hasUpdate).toBe(false);
   });
 
+  it('accepts case-insensitive GitHub owner/repo release URLs while rejecting dot traversal', () => {
+    const mixedRelease = {
+      ...release,
+      html_url: 'https://github.com/Example/PrismFlow-Test/releases/tag/v1.2.4',
+      assets: [{
+        name: 'PrismFlow-1.2.4-x64.exe', size: 42,
+        browser_download_url: 'https://github.com/Example/PrismFlow-Test/releases/download/v1.2.4/PrismFlow-1.2.4-x64.exe',
+      }],
+    };
+    const parsed = parseGithubRelease(mixedRelease, '1.2.3', repo);
+    expect(parsed.hasUpdate).toBe(true);
+    expect(parsed.assets).toHaveLength(1);
+    expect(() => parseGithubRelease({
+      ...release,
+      html_url: 'https://github.com/example/prismflow-test/releases/../../other/repo/releases/tag/v1.2.4',
+    }, '1.2.3', repo)).toThrow('Invalid GitHub release');
+  });
+
   it('rejects malformed releases and URLs outside the repository release path', () => {
     for (const html_url of [
       'https://github.com.evil.example/example/prismflow-test/releases/tag/v1.2.4',
@@ -113,11 +139,11 @@ describe('selectAppUpdateAsset and parseSha256Sums', () => {
     { name: 'PrismFlow-android-debug.apk', size: 100, downloadUrl: 'https://github.com/a/b/releases/download/v0.1.5/PrismFlow-android-debug.apk' },
   ];
 
-  it('selects NSIS .exe, portable .zip, and prefers signed Android APK', () => {
+  it('selects NSIS .exe, portable .zip, and rejects debug-only Android APKs', () => {
     expect(selectAppUpdateAsset(assets, { platform: 'windows', arch: 'x64', installMode: 'nsis' })?.name).toBe('PrismFlow-0.1.5-x64.exe');
     expect(selectAppUpdateAsset(assets, { platform: 'windows', arch: 'x64', installMode: 'portable' })?.name).toBe('PrismFlow-0.1.5-x64.zip');
     expect(selectAppUpdateAsset(assets, { platform: 'android' })?.name).toBe('PrismFlow-android.apk');
-    expect(selectAppUpdateAsset([assets[3]], { platform: 'android' })?.name).toBe('PrismFlow-android-debug.apk');
+    expect(selectAppUpdateAsset([assets[3]], { platform: 'android' })).toBeUndefined();
   });
 
   it('parses standard GNU sha256sum files with ./ and * prefixes', () => {

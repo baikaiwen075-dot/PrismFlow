@@ -15,32 +15,101 @@ import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.service.quicksettings.TileService
-import android.util.AtomicFile
 import org.json.JSONArray
 import org.json.JSONObject
 import org.prismflow.app.LibboxAdapter.call
 import java.io.Closeable
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
+
+private val jsonWriteSeq = AtomicLong(0L)
 
 internal fun Context.readJson(name: String): JSONObject? {
-    val file = AtomicFile(File(filesDir, name))
-    return try { JSONObject(String(file.readFully(), Charsets.UTF_8)) }
-    catch (error: FileNotFoundException) { if (file.baseFile.exists()) throw error else null }
+    val target = File(filesDir, name)
+    var lastError: Exception? = null
+    repeat(3) { attempt ->
+        if (!target.exists()) return null
+        try {
+            return JSONObject(target.readText(Charsets.UTF_8))
+        } catch (_: FileNotFoundException) {
+            return null
+        } catch (error: Exception) {
+            lastError = error
+            if (attempt < 2) {
+                try {
+                    Thread.sleep(15L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return null
+                }
+            }
+        }
+    }
+    throw checkNotNull(lastError)
 }
 
 internal fun Context.writeJson(name: String, value: JSONObject) {
-    val file = AtomicFile(File(filesDir, name))
-    val stream = file.startWrite()
+    val dir = filesDir.apply { mkdirs() }
+    val target = File(dir, name)
+    val tmp = File(dir, "$name.${Process.myPid()}.${Thread.currentThread().id}.${jsonWriteSeq.incrementAndGet()}.tmp")
+    val bytes = value.toString().toByteArray(Charsets.UTF_8)
     try {
-        stream.write(value.toString().toByteArray(Charsets.UTF_8))
-        file.finishWrite(stream)
+        FileOutputStream(tmp).use { output ->
+            output.write(bytes)
+            output.flush()
+            output.fd.sync()
+        }
+        try {
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } catch (_: Exception) {
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
     } catch (error: Exception) {
-        file.failWrite(stream)
+        tmp.delete()
         throw error
     }
+}
+
+internal fun routingConfigFingerprint(state: JSONObject?): String {
+    if (state == null) return ""
+    val digest = MessageDigest.getInstance("SHA-256")
+    val normalized = JSONObject()
+    val nodes = JSONArray()
+    val rawNodes = state.optJSONArray("nodes")
+    if (rawNodes != null) {
+        for (i in 0 until rawNodes.length()) {
+            val item = rawNodes.optJSONObject(i) ?: continue
+            val copy = JSONObject(item.toString())
+            copy.remove("metrics")
+            copy.remove("updatedAt")
+            copy.remove("createdAt")
+            nodes.put(copy)
+        }
+    }
+    normalized.put("nodes", nodes)
+    normalized.put("rules", state.optJSONArray("rules") ?: JSONArray())
+    normalized.put("scenarios", state.optJSONArray("scenarios") ?: JSONArray())
+    val rawSettings = state.optJSONObject("settings")
+    if (rawSettings != null) {
+        val settings = JSONObject(rawSettings.toString())
+        for (nonCore in listOf(
+            "theme", "language", "updateRepo", "webdavSync",
+            "delayTestUrl", "delayTestTimeoutMs", "delayTestConcurrency", "customDelayTestUrls",
+            "speedTestUrl", "speedTestTimeoutMs", "speedTestConcurrency", "customSpeedTestUrls",
+        )) {
+            settings.remove(nonCore)
+        }
+        normalized.put("settings", settings)
+    }
+    return digest.digest(normalized.toString().toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
 }
 
 internal fun JSONArray.strings(): List<String> = (0 until length()).map(::getString)

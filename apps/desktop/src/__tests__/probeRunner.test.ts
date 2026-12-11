@@ -230,4 +230,29 @@ describe('ProbeRunner', () => {
     expect(result.map((entry) => entry.error)).toEqual(['core unavailable', 'core unavailable']);
     expect(progress).toHaveBeenCalledTimes(2);
   });
+
+  it('isolates an unsupported VLESS node while still testing healthy peers in the same batch', async () => {
+    const { runner } = proxyStub((_req, res) => { res.writeHead(204).end(); });
+    const badVless: ProxyNode = {
+      id: 'bad-vless', name: 'Bad', protocol: 'vless', server: '192.0.2.1', port: 443,
+      groupId: 'manual', uuid: '00000000-0000-4000-8000-000000000001', encryption: 'unsupported',
+      createdAt: 1, updatedAt: 1,
+    };
+    const healthy = node('ok', 1080);
+    const results = await runner.testRealDelay([badVless, healthy], {
+      ...createDefaultSettings(), delayTestUrl: 'http://example.com/generate_204',
+    });
+    expect(results).toHaveLength(2);
+    expect(results[0]).toMatchObject({ nodeId: 'bad-vless', kind: 'realDelay', latencyMs: -1, error: expect.stringMatching(/VLESS/i) });
+    expect(results[1]).toMatchObject({ nodeId: 'ok', kind: 'realDelay' });
+    expect(results[1].error).toBeUndefined();
+  });
+
+  it('rejects empty 204 or zero-byte 200 responses during speed tests', async () => {
+    const { runner } = proxyStub((_req, res) => { res.writeHead(204).end(); });
+    const [result] = await runner.testDownloadSpeed(synthetic(1), {
+      ...createDefaultSettings(), speedTestUrl: 'http://example.com/empty',
+    });
+    expect(result).toMatchObject({ kind: 'speed', bytesPerSecond: 0, error: expect.stringMatching(/empty response/i) });
+  });
 });

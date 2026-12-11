@@ -1,6 +1,6 @@
 import { normalizeEndpoint } from '../parsers/shared.js';
 import { parseProxyUri, serializeProxyUri } from '../parsers/uri.js';
-import type { AppSettings, ProxyNode, TlsSettings, TransportSettings } from '../types.js';
+import type { AppSettings, ProxyNode, SingBoxConfigOptions, TlsSettings, TransportSettings } from '../types.js';
 
 const shadowsocksMethods = new Set([
   'none', 'aes-128-gcm', 'aes-192-gcm', 'aes-256-gcm',
@@ -20,9 +20,11 @@ function isIpPrefix(value: string): boolean {
     normalizeEndpoint(address, 1)?.server === address;
 }
 
-export function isUsableSecondaryNode(node: ProxyNode): boolean {
+export function isUsableSecondaryNode(node: ProxyNode, schema?: SingBoxConfigOptions['schema']): boolean {
+  const modern = schema === 'modern';
   if (!Number.isInteger(node.port) || !normalizeEndpoint(node.server, node.port)) return false;
   if (!parseProxyUri(serializeProxyUri(node), node.groupId)) return false;
+  if (!modern && node.tls?.certificatePublicKeySha256?.length) return false;
   if (node.protocol === 'wireguard') {
     const key = /^[A-Za-z0-9+/]{43}=$/;
     return key.test(node.privateKey) && key.test(node.peerPublicKey) &&
@@ -30,14 +32,17 @@ export function isUsableSecondaryNode(node: ProxyNode): boolean {
       node.localAddress.every(isIpPrefix) && (node.allowedIps?.every(isIpPrefix) ?? true);
   }
   if (node.protocol === 'vless') {
-    return typeof node.uuid === 'string' && (!node.flow || node.flow === 'xtls-rprx-vision');
+    return typeof node.uuid === 'string' &&
+      (!node.flow || node.flow === 'xtls-rprx-vision') &&
+      (!node.encryption || node.encryption === 'none');
   }
   if (node.protocol === 'shadowsocks') {
     return typeof node.password === 'string' && shadowsocksMethods.has(node.method) &&
       (!node.plugin || ['obfs', 'obfs-local', 'v2ray-plugin'].includes(node.plugin));
   }
   if (node.protocol === 'hysteria2' && node.obfs) {
-    return ['salamander', 'gecko'].includes(node.obfs) && !!node.obfsPassword;
+    const supported = modern ? ['salamander', 'gecko'] : ['salamander'];
+    return supported.includes(node.obfs) && !!node.obfsPassword;
   }
   if (node.protocol === 'trojan' || node.protocol === 'hysteria2') return typeof node.password === 'string';
   if (node.protocol === 'tuic') return typeof node.uuid === 'string' && typeof node.password === 'string';
@@ -54,14 +59,19 @@ function hysteriaBandwidth(mbps: number | undefined, defaultMbps: number | undef
     ? Math.max(1, Math.floor(bandwidth)) : undefined;
 }
 
-function buildTls(tls: TlsSettings | undefined): Record<string, unknown> | undefined {
+function buildTls(tls: TlsSettings | undefined, modern: boolean): Record<string, unknown> | undefined {
   if (!tls?.enabled) return undefined;
+  const pins = tls.certificatePublicKeySha256?.filter(Boolean);
+  if (pins?.length && !modern) {
+    throw new Error('TLS certificate_public_key_sha256 requires sing-box 1.12 or newer');
+  }
   return defined({
     enabled: true,
     server_name: tls.serverName,
     insecure: tls.insecure,
     disable_sni: tls.disableSni,
     alpn: tls.alpn,
+    certificate_public_key_sha256: pins?.length ? pins : undefined,
     utls: tls.fingerprint || tls.reality
       ? { enabled: true, fingerprint: tls.fingerprint || 'chrome' }
       : undefined,
@@ -73,20 +83,26 @@ function buildTls(tls: TlsSettings | undefined): Record<string, unknown> | undef
 
 function buildTransport(transport: TransportSettings | undefined): Record<string, unknown> | undefined {
   if (!transport || transport.type === 'tcp') return undefined;
-  const { type, path, host, headers, serviceName } = transport;
+  const { type, path, host, headers, serviceName, maxEarlyData, earlyDataHeaderName } = transport;
   switch (type) {
     case 'ws': {
       const hasHostHeader = Object.keys(headers ?? {}).some((name) => name.toLowerCase() === 'host');
       const [pathname, query] = path?.split(/\?(.*)/s) ?? [];
       const params = query?.split('&') ?? [];
       const earlyData = params.find((param) => /^ed=\d+$/.test(param));
-      const size = earlyData ? Number(earlyData.slice(3)) : 0;
-      const enabled = Number.isSafeInteger(size) && size > 0;
+      const querySize = earlyData ? Number(earlyData.slice(3)) : 0;
+      const explicitSize = maxEarlyData !== undefined && Number.isSafeInteger(maxEarlyData) && maxEarlyData > 0
+        ? maxEarlyData : 0;
+      const size = explicitSize || (Number.isSafeInteger(querySize) && querySize > 0 ? querySize : 0);
+      const fromQuery = !explicitSize && size > 0;
       const remaining = params.filter((param) => !/^ed=/.test(param)).join('&');
       return defined({
-        type, path: enabled ? (pathname || '/') + (remaining ? '?' + remaining : '') : path,
+        type, path: fromQuery ? (pathname || '/') + (remaining ? '?' + remaining : '') : path,
         headers: host && !hasHostHeader ? { ...headers, Host: host } : headers,
-        ...(enabled && { max_early_data: size, early_data_header_name: 'Sec-WebSocket-Protocol' }),
+        ...(size > 0 && {
+          max_early_data: size,
+          early_data_header_name: earlyDataHeaderName || 'Sec-WebSocket-Protocol',
+        }),
       });
     }
     case 'grpc':
@@ -107,9 +123,11 @@ export function buildOutboundFromNode(
   node: ProxyNode,
   tag = 'proxy',
   defaults?: Pick<AppSettings, 'hysteria2DefaultUpMbps' | 'hysteria2DefaultDownMbps'>,
+  schema?: SingBoxConfigOptions['schema'],
 ): Record<string, unknown> {
+  const modern = schema === 'modern';
   const base = { type: node.protocol, tag, server: node.server, server_port: node.port };
-  const tls = buildTls(node.tls);
+  const tls = buildTls(node.tls, modern);
   const transport = buildTransport(node.transport);
   switch (node.protocol) {
     case 'vless':
@@ -139,6 +157,14 @@ export function buildOutboundFromNode(
         plugin: node.plugin === 'obfs' ? 'obfs-local' : node.plugin, plugin_opts: node.pluginOpts,
       });
     case 'hysteria2':
+      if (node.obfs) {
+        if (!modern && node.obfs !== 'salamander') {
+          throw new Error(`Hysteria2 obfs "${node.obfs}" requires sing-box 1.12 or newer`);
+        }
+        if (modern && !['salamander', 'gecko'].includes(node.obfs)) {
+          throw new Error(`Unsupported Hysteria2 obfs type "${node.obfs}"`);
+        }
+      }
       return defined({
         ...base,
         password: node.password,

@@ -37,18 +37,55 @@ export function createCapacitorBridge(plugin: NativePlugin): PrismBridge {
       return (await invoke<{ results: NodeTestResult[] }>(method, { ...options, batchId })).results
     } finally { subscription?.remove() }
   }
-  const probe = (nodes: ProxyNode[], settings: AppSettings) => ({
-    settings,
-    probes: nodes.map((node) => ({
-      nodeId: node.id,
-      config: buildProbeBatchConfig({
-        nodes: [node],
-        startPort: 1,
-        hysteria2DefaultUpMbps: settings.hysteria2DefaultUpMbps,
-        hysteria2DefaultDownMbps: settings.hysteria2DefaultDownMbps,
-      }).config,
-    })),
-  })
+  const runProbeTest = async (
+    method: 'testRealDelay' | 'testDownloadSpeed',
+    kind: 'realDelay' | 'speed',
+    nodes: ProxyNode[],
+    settings: AppSettings,
+    onProgress?: (progress: TestBatchProgress) => void,
+  ): Promise<NodeTestResult[]> => {
+    const probes: Array<{ nodeId: string; config: Record<string, unknown> }> = []
+    const failures = new Map<string, NodeTestResult>()
+    let completed = 0
+    for (const node of nodes) {
+      try {
+        const built = buildProbeBatchConfig({
+          nodes: [node],
+          startPort: 1,
+          hysteria2DefaultUpMbps: settings.hysteria2DefaultUpMbps,
+          hysteria2DefaultDownMbps: settings.hysteria2DefaultDownMbps,
+        })
+        if (built.portMap.length === 1) {
+          probes.push({ nodeId: node.id, config: built.config })
+          continue
+        }
+        const reason = built.skipped?.[0]?.error ?? 'Unsupported node configuration'
+        const result: NodeTestResult = kind === 'speed'
+          ? { nodeId: node.id, kind: 'speed', bytesPerSecond: 0, error: reason }
+          : { nodeId: node.id, kind: 'realDelay', latencyMs: -1, error: reason }
+        failures.set(node.id, result)
+        onProgress?.({ kind, completed: ++completed, total: nodes.length, result })
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : 'Unsupported node configuration'
+        const result: NodeTestResult = kind === 'speed'
+          ? { nodeId: node.id, kind: 'speed', bytesPerSecond: 0, error: reason }
+          : { nodeId: node.id, kind: 'realDelay', latencyMs: -1, error: reason }
+        failures.set(node.id, result)
+        onProgress?.({ kind, completed: ++completed, total: nodes.length, result })
+      }
+    }
+    if (!probes.length) {
+      return nodes.map((node) => failures.get(node.id)!)
+    }
+    const nativeResults = await test(method, { settings, probes }, onProgress
+      ? (progress) => onProgress({ ...progress, completed: failures.size + progress.completed, total: nodes.length })
+      : undefined)
+    const byId = new Map<string, NodeTestResult>(failures)
+    for (const result of nativeResults) byId.set(result.nodeId, result)
+    return nodes.map((node) => byId.get(node.id) ?? (kind === 'speed'
+      ? { nodeId: node.id, kind: 'speed', bytesPerSecond: 0, error: 'Missing test result' }
+      : { nodeId: node.id, kind: 'realDelay', latencyMs: -1, error: 'Missing test result' }))
+  }
   const subscribe = <T>(event: string, listener: (value: T) => void) => {
     const subscription = listen(event, listener)
     void subscription.ready.catch(() => {})
@@ -69,8 +106,8 @@ export function createCapacitorBridge(plugin: NativePlugin): PrismBridge {
     fetchSubscription: (url, userAgent) => invoke('fetchSubscription', { url, userAgent }),
     testTcping: (nodes, timeoutMs, concurrency, progress) =>
       test('testTcping', { nodes, timeoutMs, concurrency }, progress),
-    testRealDelay: (nodes, settings, progress) => test('testRealDelay', probe(nodes, settings), progress),
-    testDownloadSpeed: (nodes, settings, progress) => test('testDownloadSpeed', probe(nodes, settings), progress),
+    testRealDelay: (nodes, settings, progress) => runProbeTest('testRealDelay', 'realDelay', nodes, settings, progress),
+    testDownloadSpeed: (nodes, settings, progress) => runProbeTest('testDownloadSpeed', 'speed', nodes, settings, progress),
     cancelTests: () => invoke('cancelTests'),
     setSystemProxy: () => invoke('setSystemProxy'),
     checkAdminPrivileges: async () => (await invoke<{ granted: boolean }>('checkAdminPrivileges')).granted,

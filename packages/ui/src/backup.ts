@@ -1,4 +1,4 @@
-import { createDefaultSettings, createInitialState, isScenario, isValidGithubRepo, isValidHttpsUrl, MANUAL_GROUP_ID, normalizePersistedState, type AppSettings, type PersistedState, type ProxyNode,
+import { createDefaultSettings, createInitialState, isScenario, isValidGithubRepo, isValidHttpsUrl, isValidRuleSetUrl, MANUAL_GROUP_ID, normalizePersistedState, type AppSettings, type PersistedState, type ProxyNode,
   type RoutingRule, type SubscriptionGroup } from '@prismflow/core'
 import { matchTypes, protocols, routingModes, ruleActions, validHttpUrl, validateNode, validRuleValues } from './model'
 
@@ -74,13 +74,14 @@ function readSettings(input: unknown): AppSettings {
   const backupPath = remotePath.trim() || defaults.webdavSync.remotePath
   assert((endpoint === '' || validProbeUrl(endpoint)) && !username.includes(':') && validWebDavPath(backupPath)
     && optional(webdav.password, text) && (webdav.lastSyncedAt === null || optional(webdav.lastSyncedAt, validTimestamp)))
+  const srsUrls = (value: unknown) => list(value) && value.every(isValidRuleSetUrl)
   const probeUrls = (value: unknown) => list(value) && value.every(validProbeUrl)
   assert(oneOf(values.routingMode, routingModes) && oneOf(values.theme, ['dark', 'light', 'system'])
     && oneOf(values.language, ['zh-CN', 'en-US']) && oneOf(values.systemProxyMode, ['clear', 'set', 'keep'])
     && oneOf(values.ruleSetSource, ['sagernet', 'metacubex', 'jsdelivr'])
     && oneOf(values.ruleSetUpdateInterval, ['1d', '3d', '7d'])
     && optional(data.customDelayTestUrls, probeUrls) && optional(data.customSpeedTestUrls, probeUrls)
-    && oneOf(values.tunStack, ['system', 'mixed', 'gvisor']) && optional(data.chinaRuleSetUrls, list) && optional(data.adRuleSetUrls, list)
+    && oneOf(values.tunStack, ['system', 'mixed', 'gvisor']) && optional(data.chinaRuleSetUrls, srsUrls) && optional(data.adRuleSetUrls, srsUrls)
     && optional(data.updateRepo, text) && optional(data.ruleSetMirrorPrefix, text) && optional(data.ruleSetUrlTestInterval, text))
   const result = { ...values, perAppProxy: { mode: app.mode, packages: app.packages },
     webdavSync: { enabled, endpoint, username, remotePath: backupPath,
@@ -173,12 +174,12 @@ export function parseBackup(json: string): PersistedState {
   assert(groupIds.size === groups.length && nodeIds.size === nodes.length && new Set(rules.map(({ id }) => id)).size === rules.length
     && nodes.every(({ groupId }) => groupIds.has(groupId)))
   assert(data.scenarios === undefined || (Array.isArray(data.scenarios) && data.scenarios.every(isScenario)))
-  const state = normalizePersistedState({ nodes, groups, rules, settings: readSettings(data.settings), scenarios: data.scenarios,
+  const state = normalizePersistedState({ nodes, groups, rules, settings: readSettings(data.settings), scenarios: data.scenarios, routingPresetVersion: data.routingPresetVersion,
     activeNodeId: text(data.activeNodeId) && nodeIds.has(data.activeNodeId) ? data.activeNodeId : null })
   if (Array.isArray(data.scenarios)) {
     const scenarios = state.scenarios ?? []
     assert(new Set(scenarios.map(({ id }) => id)).size === scenarios.length
-      && scenarios.every(({ ruleSetUrls }) => ruleSetUrls.every(isValidHttpsUrl)))
+      && scenarios.every(({ ruleSetUrls }) => ruleSetUrls.every(isValidRuleSetUrl)))
   }
   return state
 }

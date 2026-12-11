@@ -1,10 +1,16 @@
 import type { AppSettings, PersistedState, ProxyNode, RoutingRule, ScenarioRule } from './types.js';
 import { isUdpOnlyProtocol } from './utils/nodes.js';
-import { geoRuleSetKey } from './utils/semver.js';
+import { geoRuleSetKey, resolveRuleSetSourceUrl } from './utils/semver.js';
 
 export const MANUAL_GROUP_ID = 'manual';
 export const DEFAULT_UPDATE_REPO = 'baikaiwen075-dot/PrismFlow';
+export const CURRENT_ROUTING_PRESET_VERSION = 1;
+export const DEFAULT_AD_RULE_SET_URL = 'https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs';
 const LEGACY_SPEED_TEST_URL = 'https://speed.cloudflare.com/__down?bytes=10485760';
+
+export function defaultAdRuleSetUrls(source?: AppSettings['ruleSetSource']): string[] {
+  return [resolveRuleSetSourceUrl(DEFAULT_AD_RULE_SET_URL, source)];
+}
 
 export const DELAY_TEST_PRESETS = [
   { name: 'Google', url: 'https://www.gstatic.com/generate_204' },
@@ -126,6 +132,7 @@ export function createInitialState(): PersistedState {
     }],
     rules: createDefaultRules(),
     scenarios: createDefaultScenarioRules(),
+    routingPresetVersion: CURRENT_ROUTING_PRESET_VERSION,
     settings: createDefaultSettings(),
     activeNodeId: null,
   };
@@ -212,6 +219,20 @@ function readIntegerInRange(value: unknown, min: number, max = Infinity): number
   return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max ? value : undefined;
 }
 
+function sanitizeAdRuleSetUrls(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.flatMap((item) => {
+    if (typeof item !== 'string') return [];
+    try {
+      const key = geoRuleSetKey(new URL(item).pathname);
+      if (key === 'geosite-cn' || key === 'geoip-cn') return [];
+    } catch {
+      // Keep non-URL entries for upstream validation to handle.
+    }
+    return [item];
+  });
+}
+
 export function normalizePersistedState(raw: unknown): PersistedState {
   const initial = createInitialState();
   if (!isRecord(raw) || !Array.isArray(raw.nodes) || !Array.isArray(raw.groups) ||
@@ -219,7 +240,10 @@ export function normalizePersistedState(raw: unknown): PersistedState {
     !(raw.activeNodeId === null || typeof raw.activeNodeId === 'string')) return initial;
   const { settings } = raw;
   const legacySpeedTestUrl = settings.speedTestUrl === LEGACY_SPEED_TEST_URL;
+  const presetVersion = typeof raw.routingPresetVersion === 'number' && Number.isInteger(raw.routingPresetVersion)
+    ? raw.routingPresetVersion : 0;
   const { password, lastSyncedAt, ...webdavSync } = isRecord(settings.webdavSync) ? settings.webdavSync : {};
+  const cleanedAdRuleSetUrls = sanitizeAdRuleSetUrls(settings.adRuleSetUrls);
   return {
     ...initial,
     nodes: (raw.nodes as ProxyNode[]).map((node) =>
@@ -230,10 +254,14 @@ export function normalizePersistedState(raw: unknown): PersistedState {
     rules: raw.rules,
     activeNodeId: raw.activeNodeId,
     scenarios: Array.isArray(raw.scenarios)
-      ? mergeScenarioPresets(raw.scenarios.filter(isScenario), initial.scenarios ?? [])
+      ? (presetVersion >= CURRENT_ROUTING_PRESET_VERSION
+        ? raw.scenarios.filter(isScenario)
+        : mergeScenarioPresets(raw.scenarios.filter(isScenario), initial.scenarios ?? []))
       : initial.scenarios,
+    routingPresetVersion: CURRENT_ROUTING_PRESET_VERSION,
     settings: {
       ...initial.settings, ...settings,
+      ...(cleanedAdRuleSetUrls !== undefined ? { adRuleSetUrls: cleanedAdRuleSetUrls } : {}),
       updateRepo: (typeof settings.updateRepo === 'string' && settings.updateRepo.trim()) || DEFAULT_UPDATE_REPO,
       blockWebRtcStun: typeof settings.blockWebRtcStun === 'boolean' ? settings.blockWebRtcStun : true,
       ruleSetSource: RULE_SET_SOURCES.find(({ id }) => id === settings.ruleSetSource)?.id ?? 'sagernet',

@@ -37,6 +37,8 @@ export function createDemoNodes() {
   }))
 }
 
+function cloneJson<T>(value: T): T { return JSON.parse(JSON.stringify(value)) as T }
+
 function delay(ms: number, signal: AbortSignal): Promise<boolean> {
   return new Promise((resolve) => {
     if (signal.aborted) { resolve(false); return }
@@ -72,7 +74,7 @@ export function createBrowserMockBridge(): PrismBridge {
   let state = createInitialState()
   let coreVersion = '1.12.0'
   state.settings.theme = 'light'
-  state.groups = structuredClone(demoGroups)
+  state.groups = cloneJson(demoGroups)
   state.nodes = createDemoNodes()
   state.activeNodeId = state.nodes[0]?.id ?? null
   try {
@@ -204,9 +206,9 @@ export function createBrowserMockBridge(): PrismBridge {
       emitTraffic()
       log('demoLogStop')
     },
-    async loadState() { return structuredClone(state) },
+    async loadState() { return cloneJson(state) },
     async saveState(next) {
-      state = structuredClone(next)
+      state = cloneJson(next)
       try { localStorage.setItem(storageKey, JSON.stringify(next)) }
       catch { /* Keep the current session usable when storage is unavailable. */ }
     },
@@ -230,13 +232,17 @@ export function createBrowserMockBridge(): PrismBridge {
     async getAppVersion() { return appVersion },
     async checkAppUpdate(repo) {
       if (!isValidGithubRepo(repo)) throw new Error('Invalid GitHub repository')
-      const response = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
-        headers: { Accept: 'application/vnd.github+json' },
-        signal: AbortSignal.timeout(15_000),
-        redirect: 'error',
-      })
-      if (!response.ok) throw new Error(`GitHub Releases returned HTTP ${response.status}`)
-      return parseGithubRelease(await response.json(), appVersion, repo)
+      const controller = new AbortController()
+      const timeout = window.setTimeout(() => controller.abort(), 15_000)
+      try {
+        const response = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+          headers: { Accept: 'application/vnd.github+json' },
+          signal: controller.signal,
+          redirect: 'error',
+        })
+        if (!response.ok) throw new Error(`GitHub Releases returned HTTP ${response.status}`)
+        return parseGithubRelease(await response.json(), appVersion, repo)
+      } finally { window.clearTimeout(timeout) }
     },
     async checkCoreUpdate() {
       const currentVersion = status.coreVersion ?? null
@@ -268,7 +274,7 @@ export function createBrowserMockBridge(): PrismBridge {
       logListeners.add(listener)
       return () => { logListeners.delete(listener) }
     },
-    async getConnections() { return structuredClone(connections) },
+    async getConnections() { return cloneJson(connections) },
     async closeConnection(id) {
       connections = connections.filter((connection) => connection.id !== id)
       log('demoLogClose')

@@ -5,13 +5,14 @@ import { Button, Switch } from './ui'
 
 export function ConnectButton({ large = false }: { large?: boolean }) {
   const { status, state, t, busy, toggle } = usePrism()
+  const connected = status.running || status.connecting
   return <Button
-    className={(status.running ? 'connected-button' : 'primary') + (large ? ' connect-large' : ' pill-btn')}
-    disabled={busy || (!status.running && !state.nodes.length)}
+    className={(connected ? 'connected-button' : 'primary') + (large ? ' connect-large' : ' pill-btn')}
+    disabled={!connected && (busy || !state.nodes.length)}
     onClick={() => void toggle()}
   >
     <Power size={large ? 18 : 15} strokeWidth={2} />
-    {t(status.running ? 'disconnect' : 'connect')}
+    {t(connected ? 'disconnect' : 'connect')}
   </Button>
 }
 

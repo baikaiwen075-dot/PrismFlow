@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Download, ExternalLink, RefreshCw } from 'lucide-react'
 import {
   formatBytes, formatSpeed, isValidGithubRepo,
@@ -38,59 +38,66 @@ export function UpdateCenterCard({
   coreVersion?: string | null
   onCoreUpdated?: (version: string | null) => void
 }) {
-  const { bridge, state, platform, t, setNotice } = usePrism()
+  const {
+    bridge, state, platform, t, setNotice,
+    updateWorking: working, setUpdateWorking: setWorking,
+    appUpdateProgress: appProgress, coreUpdateProgress: coreProgress,
+  } = usePrism()
   const windows = platform === 'windows' || platform === 'browser'
+  const android = platform === 'android'
   const [appVersion, setAppVersion] = useState<string>()
-  const [working, setWorking] = useState(false)
-  const [appCheck, setAppCheck] = useState<UpdateCheckResult>()
+  const [appCheckEntry, setAppCheckEntry] = useState<{ repo: string; result: UpdateCheckResult }>()
   const [coreCheck, setCoreCheck] = useState<CoreUpdateCheckResult>()
-  const [appProgress, setAppProgress] = useState<UpdateProgressEvent>()
-  const [coreProgress, setCoreProgress] = useState<UpdateProgressEvent>()
   const [ruleSetsDone, setRuleSetsDone] = useState(false)
   const [error, setError] = useState<Message>()
   const [infoNote, setInfoNote] = useState<Message>()
+  const checkSeq = useRef(0)
   const slug = repo.trim()
+  const appCheck = appCheckEntry && appCheckEntry.repo.toLowerCase() === slug.toLowerCase()
+    ? appCheckEntry.result : undefined
 
   useEffect(() => {
     let mounted = true
     void bridge.getAppVersion().then((version) => { if (mounted) setAppVersion(version) }, () => {
       if (mounted) setAppVersion('')
     })
-    const off = bridge.onUpdateProgress?.((event) => {
-      if (!mounted) return
-      if (event.target === 'app') setAppProgress(event)
-      else if (event.target === 'core') setCoreProgress(event)
-    })
-    return () => {
-      mounted = false
-      off?.()
-    }
+    return () => { mounted = false }
   }, [bridge])
 
+  useEffect(() => {
+    checkSeq.current += 1
+    setAppCheckEntry((current) => current && current.repo.toLowerCase() === slug.toLowerCase() ? current : undefined)
+  }, [slug])
+
   async function runCheckOnly() {
+    if (working) return
     if (!isValidGithubRepo(slug)) {
       setError(slug ? 'invalidUpdateRepo' : 'missingUpdateRepo')
       return
     }
+    const targetRepo = slug
+    const seq = ++checkSeq.current
     setWorking(true)
     setError(undefined)
     setInfoNote(undefined)
     setRuleSetsDone(false)
     try {
       const [appResult, coreResult] = await Promise.all([
-        bridge.checkAppUpdate(slug),
+        bridge.checkAppUpdate(targetRepo),
         windows && bridge.checkCoreUpdate ? bridge.checkCoreUpdate().catch(() => undefined) : Promise.resolve(undefined),
       ])
-      setAppCheck(appResult)
+      if (seq === checkSeq.current) setAppCheckEntry({ repo: targetRepo, result: appResult })
       if (coreResult) setCoreCheck(coreResult)
     } catch {
-      setError('updateCheckFailed')
+      if (seq === checkSeq.current) setError('updateCheckFailed')
     } finally {
       setWorking(false)
     }
   }
 
   async function installAppNow() {
+    if (working) return
+    const targetRepo = appCheckEntry?.repo ?? slug
     if (!bridge.installAppUpdate) {
       if (appCheck?.releaseUrl) await bridge.openExternalUrl(appCheck.releaseUrl)
       return
@@ -99,13 +106,15 @@ export function UpdateCenterCard({
     setError(undefined)
     setInfoNote(undefined)
     try {
-      const result = await bridge.installAppUpdate(slug)
+      const result = await bridge.installAppUpdate(targetRepo)
       if (result.action === 'permission_required') {
         setInfoNote('updatePermissionNeeded')
+      } else if (result.action === 'ready_to_install') {
+        setInfoNote('updateReadyToInstall')
       } else if (result.action === 'installer_opened') {
         setInfoNote('updateInstallerOpened')
       } else if (result.action === 'up_to_date') {
-        setAppCheck((current) => current ? { ...current, hasUpdate: false } : current)
+        setAppCheckEntry((current) => current ? { ...current, result: { ...current.result, hasUpdate: false } } : current)
       }
     } catch {
       setError('updateInstallFailed')
@@ -115,6 +124,7 @@ export function UpdateCenterCard({
   }
 
   async function runCoreUpdate() {
+    if (working) return
     setWorking(true)
     setError(undefined)
     setInfoNote(undefined)
@@ -131,21 +141,41 @@ export function UpdateCenterCard({
     }
   }
 
+  async function runRuleSetRefresh() {
+    if (working || !bridge.refreshRuleSetCache) return
+    setWorking(true)
+    setError(undefined)
+    setInfoNote(undefined)
+    setRuleSetsDone(false)
+    try {
+      await bridge.refreshRuleSetCache()
+      setRuleSetsDone(true)
+    } catch {
+      setError('failed')
+    } finally {
+      setWorking(false)
+    }
+  }
+
   async function runCheckAndUpdateAll() {
+    if (working) return
     if (!isValidGithubRepo(slug)) {
       setError(slug ? 'invalidUpdateRepo' : 'missingUpdateRepo')
       return
     }
+    const targetRepo = slug
+    const seq = ++checkSeq.current
     setWorking(true)
     setError(undefined)
     setInfoNote(undefined)
     setRuleSetsDone(false)
     try {
       const [appResult, coreResult] = await Promise.all([
-        bridge.checkAppUpdate(slug),
+        bridge.checkAppUpdate(targetRepo),
         windows && bridge.checkCoreUpdate ? bridge.checkCoreUpdate().catch(() => undefined) : Promise.resolve(undefined),
       ])
-      setAppCheck(appResult)
+      if (seq !== checkSeq.current) return
+      setAppCheckEntry({ repo: targetRepo, result: appResult })
       if (coreResult) setCoreCheck(coreResult)
 
       if (windows && coreResult?.hasUpdate) {
@@ -157,13 +187,14 @@ export function UpdateCenterCard({
       }
 
       if (bridge.refreshRuleSetCache) {
-        await bridge.refreshRuleSetCache().catch(() => {})
+        await bridge.refreshRuleSetCache()
         setRuleSetsDone(true)
       }
 
       if (appResult.hasUpdate && bridge.installAppUpdate) {
-        const result = await bridge.installAppUpdate(slug)
+        const result = await bridge.installAppUpdate(targetRepo)
         if (result.action === 'permission_required') setInfoNote('updatePermissionNeeded')
+        else if (result.action === 'ready_to_install') setInfoNote('updateReadyToInstall')
         else if (result.action === 'installer_opened') setInfoNote('updateInstallerOpened')
       }
     } catch {
@@ -203,15 +234,17 @@ export function UpdateCenterCard({
         </div>
       </div>
 
-      {windows && <div className="update-item-row">
+      {(windows || android) && <div className="update-item-row">
         <div className="update-item-meta">
           <strong>{t('singBoxCore')}</strong>
           <small className="muted">{coreVersion === null ? t('noCore') : coreVersion ? versionLabel(coreVersion) : '—'}</small>
         </div>
         <div className="update-item-status">
-          {coreCheck && !coreCheck.hasUpdate && <span className="pill good">{t('upToDate')}</span>}
-          {coreCheck?.hasUpdate && <span className="pill warning">{t('updateAvailable')} {versionLabel(coreCheck.latestVersion)}</span>}
-          <Button disabled={working} onClick={() => void runCoreUpdate()}><Download size={15} />{t('updateCore')}</Button>
+          {windows ? <>
+            {coreCheck && !coreCheck.hasUpdate && <span className="pill good">{t('upToDate')}</span>}
+            {coreCheck?.hasUpdate && <span className="pill warning">{t('updateAvailable')} {versionLabel(coreCheck.latestVersion)}</span>}
+            <Button disabled={working} onClick={() => void runCoreUpdate()}><Download size={15} />{t('updateCore')}</Button>
+          </> : <span className="pill">{t('bundledWithApp')}</span>}
         </div>
       </div>}
 
@@ -222,11 +255,9 @@ export function UpdateCenterCard({
         </div>
         <div className="update-item-status">
           {ruleSetsDone && <span className="pill good">{t('ruleSetCacheRefreshed')}</span>}
-          {bridge.refreshRuleSetCache && <Button disabled={working} onClick={() => void (async () => {
-            setWorking(true)
-            try { await bridge.refreshRuleSetCache?.(); setRuleSetsDone(true) }
-            finally { setWorking(false) }
-          })()}><RefreshCw size={15} />{t('refreshRuleSetCache')}</Button>}
+          {bridge.refreshRuleSetCache && <Button disabled={working} onClick={() => void runRuleSetRefresh()}>
+            <RefreshCw size={15} />{t('refreshRuleSetCache')}
+          </Button>}
         </div>
       </div>
     </div>

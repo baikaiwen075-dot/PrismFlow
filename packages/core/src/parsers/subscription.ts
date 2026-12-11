@@ -39,28 +39,32 @@ function readEntries(
   });
 }
 
+function hasKey(target: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(target, key);
+}
+
 function readStructured(value: unknown, groupId?: string): ParsedSubscription | undefined {
   const document = asRecord(value);
   if (!document) return undefined;
 
-  if (Object.hasOwn(document, 'proxies')) {
+  if (hasKey(document, 'proxies')) {
     const result: ParsedSubscription = { format: 'clash-yaml', nodes: [], errors: [] };
     readEntries(result, 'proxies', document.proxies, groupId);
     return result;
   }
 
-  if (Object.hasOwn(document, 'outbounds') || Object.hasOwn(document, 'endpoints')) {
+  if (hasKey(document, 'outbounds') || hasKey(document, 'endpoints')) {
     const result: ParsedSubscription = { format: 'sing-box-json', nodes: [], errors: [] };
-    if (Object.hasOwn(document, 'outbounds')) {
+    if (hasKey(document, 'outbounds')) {
       readEntries(result, 'outbounds', document.outbounds, groupId);
     }
-    if (Object.hasOwn(document, 'endpoints')) {
+    if (hasKey(document, 'endpoints')) {
       readEntries(result, 'endpoints', document.endpoints, groupId);
     }
     return result;
   }
 
-  if (Object.hasOwn(document, 'servers')) {
+  if (hasKey(document, 'servers')) {
     const result: ParsedSubscription = { format: 'sip008', nodes: [], errors: [] };
     readEntries(result, 'servers', document.servers, groupId);
     return result;

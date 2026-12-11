@@ -47,7 +47,7 @@ export function withRuntimeCache(configJson: string, runtime: string): string {
   return JSON.stringify(config);
 }
 
-export function probeSchema(version: string | null): SingBoxConfigOptions['schema'] {
+export function probeSchema(version: string | null): NonNullable<SingBoxConfigOptions['schema']> {
   const [major, minor] = (version ?? '').split('.').map(Number);
   return major > 1 || (major === 1 && minor >= 13) ? 'modern' : '1.11';
 }
@@ -55,6 +55,28 @@ export function probeSchema(version: string | null): SingBoxConfigOptions['schem
 export interface RunningCore {
   closed: Promise<{ error?: string }>;
   stop(): Promise<void>;
+}
+
+export async function checkCoreConfig(
+  executable: string, runtime: string, configJson: string, signal?: AbortSignal,
+): Promise<void> {
+  await mkdir(runtime, { recursive: true });
+  const work = await mkdtemp(join(runtime, 'check-'));
+  const config = join(work, 'config.json');
+  try {
+    await writeFile(config, withRuntimeCache(configJson, runtime), { flag: 'wx', mode: 0o600 });
+    const checkSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000);
+    await promisify(execFile)(executable, ['check', '-c', config], {
+      cwd: work, windowsHide: true, signal: checkSignal,
+    });
+  } catch (error) {
+    if (isMissing(error)) throw new Error('CORE_MISSING');
+    const detail = typeof error === 'object' && error !== null && 'stderr' in error && typeof error.stderr === 'string'
+      ? error.stderr.trim() : '';
+    throw new Error(detail || (error instanceof Error ? error.message : 'sing-box config check failed'));
+  } finally {
+    await rm(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 }).catch(() => {});
+  }
 }
 
 export async function launchCore(
@@ -173,6 +195,10 @@ export class CoreProcessManager {
       if (isMissing(error)) return null;
       throw error;
     }
+  }
+
+  async checkConfig(configJson: string, signal?: AbortSignal): Promise<void> {
+    await checkCoreConfig(this.executable, this.runtime, configJson, signal);
   }
 
   async startProxy(nodeId: string, configJson: string, settings: AppSettings, signal?: AbortSignal): Promise<void> {

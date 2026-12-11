@@ -36,11 +36,13 @@ class ProxyTileService : TileService() {
 
     private fun hasSavedSession(): Boolean {
         val session = readJson(ProxyVpnService.SESSION) ?: return false
+        if (session.optBoolean("stale", false)) return false
         val state = readJson("state.json") ?: return false
-        val nodeId = session.getString("nodeId")
-        val nodes = state.getJSONArray("nodes")
+        val nodeId = session.optString("nodeId")
+        if (nodeId.isBlank()) return false
+        val nodes = state.optJSONArray("nodes") ?: return false
         return state.optString("activeNodeId") == nodeId &&
-            (0 until nodes.length()).any { nodes.getJSONObject(it).optString("id") == nodeId }
+            (0 until nodes.length()).any { nodes.optJSONObject(it)?.optString("id") == nodeId }
     }
 
     private fun refresh() {

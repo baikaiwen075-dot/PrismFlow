@@ -1,5 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
+import { psString } from './windowsShell';
+
 const takeoverFlag = '--takeover-elevated';
 
 export function hasElevatedTakeoverFlag(args: readonly string[]): boolean {
@@ -24,7 +26,7 @@ interface InstanceData {
 export async function acquireInstanceLock(
   requestLock: (data: InstanceData) => boolean, data: InstanceData,
 ): Promise<boolean> {
-  const deadline = performance.now() + 3000;
+  const deadline = performance.now() + 15_000;
   do {
     if (requestLock(data)) return true;
     if ((!data.elevated && !data.takeoverElevated) || performance.now() + 150 > deadline) return false;
@@ -34,10 +36,9 @@ export async function acquireInstanceLock(
 }
 
 export function buildRelaunchAsAdminCommand(executable: string, args: readonly string[], cwd: string): string {
-  const quote = (value: string) => "'" + value.replaceAll("'", "''") + "'";
   // Start-Process joins ArgumentList into a single Windows command line.
   const commandLine = [...args.filter((arg) => arg !== takeoverFlag), takeoverFlag].map((arg) =>
     '"' + arg.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, '$&$&') + '"').join(' ');
-  return 'Start-Process -Verb RunAs -FilePath ' + quote(executable) +
-    ' -WorkingDirectory ' + quote(cwd) + ' -ArgumentList ' + quote(commandLine);
+  return 'Start-Process -Verb RunAs -FilePath ' + psString(executable) +
+    ' -WorkingDirectory ' + psString(cwd) + ' -ArgumentList ' + psString(commandLine);
 }

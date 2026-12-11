@@ -28,12 +28,47 @@ describe('appUpdater', () => {
     expect(nsis).toContain('Start-Process -FilePath $execPath');
 
     const portable = buildWindowsUpdateScript({
-      mode: 'portable', pid: 5555, artifactPath: 'C:\\Temp\\PrismFlow-0.1.5-x64.zip',
-      execPath: 'D:\\Portable\\PrismFlow\\PrismFlow.exe', workDir: 'C:\\Temp\\work',
+      mode: 'portable', pid: 5555, artifactPath: 'C:\\Temp\\[v1]\\PrismFlow-0.1.5-x64.zip',
+      execPath: 'D:\\Portable [Test]\\PrismFlow\\PrismFlow.exe', workDir: 'C:\\Temp\\work [1]',
     });
-    expect(portable).toContain('Expand-Archive');
-    expect(portable).toContain('Copy-Item');
+    expect(portable).toContain('Previous PrismFlow process did not exit in time');
+    expect(portable).toContain('Expand-Archive -LiteralPath');
+    expect(portable).toContain('Copy-Item -LiteralPath $entry.FullName');
+    expect(portable).not.toContain('Copy-Item -Path ');
+    expect(portable).toContain('$backupDir');
     expect(portable).toContain('Start-Process -FilePath $execPath');
+  });
+
+  it('rejects releases missing SHA256SUMS.txt or missing the target asset checksum entry', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pf-sha-missing-'));
+    try {
+      const data = Buffer.from('prismflow-update-fixture');
+      const repo = 'example/prismflow-test';
+      const prefix = `https://github.com/${repo}/releases/`;
+      const missingEntryFetcher = async (input: string | URL) => {
+        const url = String(input);
+        if (url.includes('/releases/latest')) {
+          return new Response(JSON.stringify({
+            tag_name: 'v0.2.0',
+            html_url: prefix + 'tag/v0.2.0',
+            assets: [
+              { name: 'PrismFlow-0.2.0-x64.zip', size: data.length, browser_download_url: prefix + 'download/v0.2.0/PrismFlow-0.2.0-x64.zip' },
+              { name: 'SHA256SUMS.txt', size: 90, browser_download_url: prefix + 'download/v0.2.0/SHA256SUMS.txt' },
+            ],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (url.endsWith('SHA256SUMS.txt')) {
+          return new Response(`${'a'.repeat(64)}  ./OtherFile.zip\n`, { status: 200 });
+        }
+        return new Response(data, { status: 200, headers: { 'content-length': String(data.length) } });
+      };
+      await expect(downloadAndInstallAppUpdate({
+        currentVersion: '0.1.4', repo, arch: 'x64',
+        execPath: join(dir, 'PrismFlow.exe'), isPackaged: true, fetcher: missingEntryFetcher,
+      })).rejects.toThrow(/missing an entry/i);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it('computes SHA-256 and rejects tampered update downloads before launching installer', async () => {

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { Plus, RefreshCw, Trash2 } from 'lucide-react'
 import {
-  buildSingBoxConfig, COMMUNITY_AD_RULE_SETS, createDefaultSettings, formatBytes, isValidHttpsUrl,
+  buildSingBoxConfig, COMMUNITY_AD_RULE_SETS, defaultAdRuleSetUrls, formatBytes, isValidRuleSetUrl,
   MANUAL_GROUP_ID, RULE_SET_SOURCES, type AppSettings, type PrismBridge, type ProxyNode, type ScenarioRule,
 } from '@prismflow/core'
 import { Button, Field, Panel } from '../components/ui'
@@ -27,7 +27,6 @@ function resourceUrls(settings: AppSettings, scenarios?: ScenarioRule[]) {
   return route.rule_set?.map(({ url }) => url) ?? []
 }
 
-const defaultAds = resourceUrls({ ...createDefaultSettings(), blockAds: true })
 const communityAdUrl = COMMUNITY_AD_RULE_SETS[0].url
 type CacheInfo = Awaited<ReturnType<NonNullable<PrismBridge['getRuleSetCacheInfo']>>>
 
@@ -38,7 +37,7 @@ export function RuleSetManager() {
   const [cache, setCache] = useState<CacheInfo | null>()
   const [refreshing, setRefreshing] = useState(false)
   const resources = useMemo(() => resourceUrls(settings, scenarios), [settings, scenarios])
-  const adUrls = settings.adRuleSetUrls ?? defaultAds
+  const adUrls = settings.adRuleSetUrls ?? defaultAdRuleSetUrls(settings.ruleSetSource)
   let cacheText = t('loading')
   if (!bridge.getRuleSetCacheInfo || cache === null) cacheText = t('ruleSetCacheUnavailable')
   else if (cache?.exists) {
@@ -61,10 +60,9 @@ export function RuleSetManager() {
   }, [bridge, busy])
 
   async function addAdUrl(input: string) {
-    if (!isValidHttpsUrl(input)) { setInvalid('invalidRuleSetUrl'); return }
+    if (!isValidRuleSetUrl(input)) { setInvalid('invalidRuleSetUrl'); return }
     const url = new URL(input)
-    if (!url.pathname.toLowerCase().endsWith('.srs') || input.includes('#')) { setInvalid('invalidRuleSetUrl'); return }
-    if (adUrls.some((item) => isValidHttpsUrl(item) && new URL(item).href === url.href)) {
+    if (adUrls.some((item) => isValidRuleSetUrl(item) && new URL(item).href === url.href)) {
       setInvalid('duplicateRuleSetUrl')
       return
     }
@@ -132,7 +130,7 @@ export function RuleSetManager() {
     <div className="rule-set-section">
       <h3>{t('activeRuleSetResources')}</h3>
       {resources.length > 0 ? <ul className="rule-set-list">
-        {resources.map((url) => <li key={url} title={url}>{new URL(url).pathname.split('/').at(-1)}</li>)}
+        {resources.map((url) => <li key={url} title={url}>{new URL(url).pathname.split('/').pop()}</li>)}
       </ul> : <p className="rule-set-note muted">{t('emptyRuleSetResources')}</p>}
       <div className="rule-set-heading">
         <span className="rule-set-note muted" role="status">{cacheText}</span>

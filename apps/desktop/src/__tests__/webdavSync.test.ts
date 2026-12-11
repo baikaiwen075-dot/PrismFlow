@@ -128,3 +128,11 @@ it('keeps credentials on the configured endpoint by leaving redirects unfollowed
   await expect(downloadWebDav(config(port))).rejects.toThrow('WebDAV server returned HTTP 302');
   expect(redirected).not.toHaveBeenCalled();
 });
+
+it('rejects oversized uploads before issuing any WebDAV network request', async () => {
+  const touched = vi.fn();
+  const port = await listen(createServer((_request, response) => { touched(); response.end(); }));
+  const huge = `{"data":"${'a'.repeat(16 * 1024 * 1024)}"}`;
+  await expect(uploadWebDav(config(port), huge)).rejects.toThrow('WebDAV upload exceeds 16 MB');
+  expect(touched).not.toHaveBeenCalled();
+});

@@ -11,17 +11,27 @@ function parseServerAddress(address: string): URL {
 }
 
 function dnsServer(
-  address: string, tag: string, resolver: string, modern: boolean, throughProxy: boolean,
+  address: string, tag: string, resolver: string, modern: boolean, throughProxy: boolean, tcpOnlyProxy = false,
 ): Record<string, unknown> {
   const input = address.trim();
   if (input === 'local') return modern ? { type: 'local', tag } : { address: input, tag, detour: 'direct' };
   const url = parseServerAddress(input);
-  const scheme = url.protocol.slice(0, -1);
+  let scheme = url.protocol.slice(0, -1);
+  if (throughProxy && tcpOnlyProxy) {
+    if (!input.includes('://') || scheme === 'udp') {
+      scheme = 'tcp';
+    } else if (scheme === 'quic' || scheme === 'h3') {
+      throw new Error(`HTTP proxy outbound cannot carry ${scheme.toUpperCase()} DNS for ${tag}; use tcp://, tls://, or https://`);
+    }
+  }
   const server = url.hostname.replace(/^\[|\]$/g, '');
   const isHostname = !url.hostname.startsWith('[') && !/^\d+\.\d+\.\d+\.\d+$/.test(server);
   if (!modern) {
+    const legacyAddress = throughProxy && tcpOnlyProxy && (!input.includes('://') || url.protocol === 'udp:')
+      ? `tcp://${url.host}`
+      : (!input.includes('://') && input.includes(':') ? url.toString() : input);
     return {
-      address: !input.includes('://') && input.includes(':') ? url.toString() : input,
+      address: legacyAddress,
       tag, detour: throughProxy ? 'proxy' : 'direct',
       ...(isHostname ? { address_resolver: resolver } : {}),
     };
@@ -53,7 +63,7 @@ export function buildDnsConfig(
   const modern = schema === 'modern';
   const directMode = settings.routingMode === 'direct';
   const servers = [
-    dnsServer(settings.dnsRemote, 'dns-remote', 'dns-direct', modern, !directMode),
+    dnsServer(settings.dnsRemote, 'dns-remote', 'dns-direct', modern, !directMode, node.protocol === 'http'),
     dnsServer(settings.dnsDirect, 'dns-direct', 'dns-local', modern, false),
     dnsServer('local', 'dns-local', 'dns-local', modern, false),
   ];

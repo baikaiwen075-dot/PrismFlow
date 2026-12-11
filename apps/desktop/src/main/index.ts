@@ -1,12 +1,12 @@
 import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeTheme, net, screen, shell } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { mkdir, rm, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   buildSingBoxConfig, isValidHttpsUrl,
-  type AppSettings, type NativePlatform, type PersistedState, type PrismBridge,
+  type AppSettings, type AppUpdateInstallResult, type NativePlatform, type PersistedState, type PrismBridge,
   type ProxyNode, type SystemProxyMode, type TestBatchProgress,
 } from '@prismflow/core';
 import { batchChannel, channel } from '../ipc';
@@ -25,7 +25,8 @@ import { fetchSubscription } from './services/subscriptionFetcher';
 import { resolveIconPath, resolveTrayColorState, setWindowStatusIcon, TrayManager } from './services/trayManager';
 import { checkAppUpdate } from './services/updateChecker';
 import { downloadWebDav, testWebDav, uploadWebDav } from './services/webdavSync';
-import { runPowerShell, WindowsSystemProxy } from './services/windowsSystemProxy';
+import { runPowerShell } from './services/windowsShell';
+import { WindowsSystemProxy } from './services/windowsSystemProxy';
 
 app.setName('PrismFlow');
 void startDesktop().catch((error: Error) => {
@@ -35,6 +36,9 @@ void startDesktop().catch((error: Error) => {
 
 async function startDesktop(): Promise<void> {
   const windows = process.platform === 'win32';
+  if (windows && process.argv.some(arg => /^--?user-data-dir(?:=|$)/i.test(arg))) {
+    throw new Error('Custom user data directories are unsupported');
+  }
   const userData = app.getPath('userData');
   const systemProxy = new WindowsSystemProxy(userData);
   const currentIsAdmin = windows && await systemProxy.checkAdminPrivileges().catch(() => false);
@@ -86,6 +90,7 @@ async function runDesktop(
   let clash: ClashApiClient | undefined;
   let exiting = false;
   let downloading = false;
+  let appUpdateInProgress: Promise<AppUpdateInstallResult> | undefined;
   let pending = Promise.resolve();
 
   function queue<T>(work: () => Promise<T>): Promise<T> {
@@ -174,15 +179,44 @@ async function runDesktop(
     refreshTray();
   }
 
-  async function start(nodeId: string, config: string, settings: AppSettings, restart: boolean): Promise<void> {
+  function configMatchesSchema(configJson: string, schema: '1.11' | 'modern'): boolean {
+    try {
+      const parsed = JSON.parse(configJson) as { route?: { default_domain_resolver?: unknown } } | null;
+      const isModern = Boolean(parsed?.route?.default_domain_resolver);
+      return schema === 'modern' ? isModern : !isModern;
+    } catch {
+      return true;
+    }
+  }
+
+  async function start(
+    nodeId: string, config: string, settings: AppSettings, restart: boolean, trustedConfig = false,
+  ): Promise<void> {
     shutdown.signal.throwIfAborted();
     if (windows && settings.tunEnabled && !await systemProxy.checkAdminPrivileges()) {
       throw new Error('Run PrismFlow as administrator to enable TUN.');
     }
+    let effectiveConfig = config;
+    const liveVersion = await core.getCoreVersion().catch(() => null);
+    if (!trustedConfig && liveVersion) {
+      const liveSchema = probeSchema(liveVersion);
+      if (!configMatchesSchema(config, liveSchema)) {
+        const node = saved.nodes.find(({ id }) => id === nodeId);
+        if (node) {
+          effectiveConfig = JSON.stringify(buildSingBoxConfig({
+            node, settings, rules: saved.rules, nodes: saved.nodes, groups: saved.groups, scenarios: saved.scenarios,
+            platform, schema: liveSchema, clashApiSecret: randomUUID(),
+          }));
+        }
+      }
+    }
+    if ((restart || core.getCoreStatus().running) && liveVersion) {
+      await core.checkConfig(effectiveConfig, shutdown.signal);
+    }
     stopTelemetry();
     try {
-      if (restart || core.getCoreStatus().running) await core.restartProxy(nodeId, config, settings, shutdown.signal);
-      else await core.startProxy(nodeId, config, settings, shutdown.signal);
+      if (restart || core.getCoreStatus().running) await core.restartProxy(nodeId, effectiveConfig, settings, shutdown.signal);
+      else await core.startProxy(nodeId, effectiveConfig, settings, shutdown.signal);
       activeTun = settings.tunEnabled;
       await applySystemProxy(settings.systemProxyMode, '127.0.0.1', settings.mixedPort);
       const endpoint = core.clashEndpoint;
@@ -193,7 +227,7 @@ async function runDesktop(
         void clash.streamTraffic((tick) => send('traffic', tick), telemetry.signal);
         void clash.streamLogs(log, telemetry.signal);
       }
-      activeCore = { nodeId, config, settings };
+      activeCore = { nodeId, config: effectiveConfig, settings };
     } catch (error) {
       await stop();
       throw error;
@@ -244,7 +278,7 @@ async function runDesktop(
       node, settings, rules: saved.rules, nodes: saved.nodes, groups: saved.groups, scenarios: saved.scenarios,
       platform, schema, clashApiSecret: randomUUID(),
     });
-    await start(node.id, JSON.stringify(config), settings, core.getCoreStatus().running);
+    await start(node.id, JSON.stringify(config), settings, core.getCoreStatus().running, true);
   }
 
   const trayAction = (work: () => Promise<void>) => () => {
@@ -297,17 +331,24 @@ async function runDesktop(
     getAppVersion: async () => app.getVersion(),
     checkAppUpdate: (repo) => checkAppUpdate(app.getVersion(), repo, shutdown.signal, fetchNetwork),
     checkCoreUpdate: async () => checkCoreUpdate(await core.getCoreVersion(), shutdown.signal, fetchNetwork),
-    installAppUpdate: (repo) => downloadAndInstallAppUpdate({
-      currentVersion: app.getVersion(),
-      repo: repo?.trim() || saved.settings.updateRepo,
-      arch: process.arch,
-      execPath: process.execPath,
-      isPackaged: app.isPackaged,
-      signal: shutdown.signal,
-      fetcher: fetchNetwork,
-      onProgress: (event) => send('updateProgress', event),
-      scheduleQuit: () => { setTimeout(() => app.quit(), 350); },
-    }),
+    installAppUpdate: (repo) => {
+      if (appUpdateInProgress) {
+        return Promise.reject(new Error('An application update is already in progress'));
+      }
+      const task = downloadAndInstallAppUpdate({
+        currentVersion: app.getVersion(),
+        repo: repo?.trim() || saved.settings.updateRepo,
+        arch: process.arch,
+        execPath: process.execPath,
+        isPackaged: app.isPackaged,
+        signal: shutdown.signal,
+        fetcher: fetchNetwork,
+        onProgress: (event) => send('updateProgress', event),
+        scheduleQuit: () => { setTimeout(() => app.quit(), 350); },
+      });
+      appUpdateInProgress = task.finally(() => { appUpdateInProgress = undefined; });
+      return appUpdateInProgress;
+    },
     openExternalUrl: async (url) => {
       if (!isValidHttpsUrl(url)) throw new Error('Expected an HTTPS URL');
       await shell.openExternal(new URL(url).href);
@@ -339,8 +380,10 @@ async function runDesktop(
       relaunchAsAdmin: async () => {
         if (currentIsAdmin) return;
         elevationInProgress ??= runPowerShell(
-          buildRelaunchAsAdminCommand(process.execPath, process.argv.slice(1), process.cwd()),
-        ).then(() => app.quit()).finally(() => { elevationInProgress = undefined; });
+          buildRelaunchAsAdminCommand(process.execPath, app.isPackaged ? [] : [app.getAppPath()], dirname(process.execPath)),
+        ).then(() => {
+          // Wait for the elevated instance to acquire takeover via second-instance before exiting.
+        }).finally(() => { elevationInProgress = undefined; });
         await elevationInProgress;
       },
       captureScreenQrImages: async () => {
@@ -352,58 +395,65 @@ async function runDesktop(
         return captureInProgress;
       },
     } : {}),
-    downloadCore: (version) => queue(async () => {
-      const previous = activeCore;
-      let stoppedForSwap = false;
-      downloading = true;
-      send('updateProgress', { target: 'core', stage: 'checking' });
-      try {
-        await probes.cancelTests();
-        let lastLog = -Infinity;
-        let lastUi = -Infinity;
-        await downloadCore(executable, version, (received, total, bytesPerSecond) => {
-          const now = Date.now();
-          if (now - lastUi >= 200 || (total > 0 && received >= total)) {
-            lastUi = now;
-            send('updateProgress', {
-              target: 'core',
-              stage: 'downloading',
-              receivedBytes: received,
-              totalBytes: total,
-              bytesPerSecond,
-            });
+    downloadCore: (version) => {
+      if (downloading) return Promise.reject(new Error('sing-box update is already in progress'));
+      return queue(async () => {
+        const previous = activeCore;
+        let stoppedForSwap = false;
+        let nextVersion: string | null = null;
+        downloading = true;
+        send('updateProgress', { target: 'core', stage: 'checking' });
+        try {
+          await probes.cancelTests();
+          let lastLog = -Infinity;
+          let lastUi = -Infinity;
+          await downloadCore(executable, version, (received, total, bytesPerSecond) => {
+            const now = Date.now();
+            if (now - lastUi >= 200 || (total > 0 && received >= total)) {
+              lastUi = now;
+              send('updateProgress', {
+                target: 'core',
+                stage: 'downloading',
+                receivedBytes: received,
+                totalBytes: total,
+                bytesPerSecond,
+              });
+            }
+            if (now - lastLog < 1000 && received !== total) return;
+            lastLog = now;
+            log({ level: 'info', message: `Core download: ${received}${total ? ` / ${total}` : ''} bytes`, timestamp: now });
+          }, shutdown.signal, fetchNetwork, async () => {
+            send('updateProgress', { target: 'core', stage: 'installing' });
+            if (previous) {
+              stoppedForSwap = true;
+              await stop();
+            }
+          }, async () => {
+            nextVersion = await core.getCoreVersion();
+            if (!nextVersion) throw new Error('Downloaded sing-box binary failed version check');
+            if (previous) {
+              send('updateProgress', { target: 'core', stage: 'restarting', message: nextVersion });
+              const node = saved.nodes.find(({ id }) => id === previous.nodeId);
+              if (node) {
+                await configureFromTray(node, { ...previous.settings, systemProxyMode: activeSystemProxy });
+              } else {
+                await start(previous.nodeId, previous.config, { ...previous.settings, systemProxyMode: activeSystemProxy }, false);
+              }
+            }
+          });
+          send('updateProgress', { target: 'core', stage: 'done', message: nextVersion ?? undefined });
+        } catch (error) {
+          await core.getCoreVersion().catch(() => null);
+          send('updateProgress', { target: 'core', stage: 'error', message: error instanceof Error ? error.message : String(error) });
+          if (stoppedForSwap && previous && !core.getCoreStatus().running) {
+            await start(previous.nodeId, previous.config, { ...previous.settings, systemProxyMode: activeSystemProxy }, false, true).catch(report);
           }
-          if (now - lastLog < 1000 && received !== total) return;
-          lastLog = now;
-          log({ level: 'info', message: `Core download: ${received}${total ? ` / ${total}` : ''} bytes`, timestamp: now });
-        }, shutdown.signal, fetchNetwork, async () => {
-          send('updateProgress', { target: 'core', stage: 'installing' });
-          if (previous) {
-            stoppedForSwap = true;
-            await stop();
-          }
-        });
-        const nextVersion = await core.getCoreVersion();
-        if (previous) {
-          send('updateProgress', { target: 'core', stage: 'restarting', message: nextVersion ?? undefined });
-          const node = saved.nodes.find(({ id }) => id === previous.nodeId);
-          if (node) {
-            await configureFromTray(node, { ...previous.settings, systemProxyMode: activeSystemProxy });
-          } else {
-            await start(previous.nodeId, previous.config, { ...previous.settings, systemProxyMode: activeSystemProxy }, false);
-          }
+          throw error;
+        } finally {
+          downloading = false;
         }
-        send('updateProgress', { target: 'core', stage: 'done', message: nextVersion ?? undefined });
-      } catch (error) {
-        send('updateProgress', { target: 'core', stage: 'error', message: error instanceof Error ? error.message : String(error) });
-        if (stoppedForSwap && previous && !core.getCoreStatus().running) {
-          await start(previous.nodeId, previous.config, { ...previous.settings, systemProxyMode: activeSystemProxy }, false).catch(report);
-        }
-        throw error;
-      } finally {
-        downloading = false;
-      }
-    }),
+      });
+    },
     getInstalledApps: async () => [],
     setPerAppProxy: async () => { throw new Error('Per-app proxy settings are available on Android'); },
     getConnections: async () => await clash?.getConnections() ?? [],

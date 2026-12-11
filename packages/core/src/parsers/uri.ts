@@ -170,6 +170,9 @@ function parseShareLink(uri: string, scheme: string, payload: string, groupId?: 
       } : null;
     case 'hy2':
     case 'hysteria2':
+      if (get('pinSHA256', 'pinsha256', 'pin_sha256')) {
+        throw new ShareLinkError('Hysteria2 certificate pinning (pinSHA256) is unsupported by sing-box');
+      }
       return {
         ...common, protocol: 'hysteria2', password: auth, tls: readTls(query, true),
         obfs: get('obfs'), obfsPassword: get('obfs-password', 'obfsPassword'),

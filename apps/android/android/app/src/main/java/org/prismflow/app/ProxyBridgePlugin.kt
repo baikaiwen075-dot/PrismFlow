@@ -322,6 +322,7 @@ class ProxyBridgePlugin : Plugin() {
                     val session = JSONObject().put("nodeId", nodeId).put("nodeName", nodeName)
                         .put("language", settings.optString("language"))
                         .put("configJson", config).put("perApp", perApp)
+                        .put("stale", false)
                     context.writeJson(ProxyVpnService.SESSION, session)
                 }
             }
@@ -432,8 +433,20 @@ class ProxyBridgePlugin : Plugin() {
     }
 
     @PluginMethod fun saveState(call: PluginCall) = run(call) {
+        val next = checkNotNull(call.getObject("state"))
         withContext(Dispatchers.IO) {
-            disk.withLock { context.writeJson("state.json", checkNotNull(call.getObject("state"))) }
+            disk.withLock {
+                val previous = runCatching { context.readJson("state.json") }.getOrNull()
+                context.writeJson("state.json", next)
+                val running = ProxyVpnService.status(context).optBoolean("running")
+                if (!running && routingConfigFingerprint(previous) != routingConfigFingerprint(next)) {
+                    runCatching {
+                        context.readJson(ProxyVpnService.SESSION)?.let { session ->
+                            context.writeJson(ProxyVpnService.SESSION, session.put("stale", true))
+                        }
+                    }
+                }
+            }
         }
         null
     }
@@ -513,7 +526,12 @@ class ProxyBridgePlugin : Plugin() {
     @PluginMethod fun testTcping(call: PluginCall) = batch(call, "tcping")
     @PluginMethod fun testRealDelay(call: PluginCall) = batch(call, "realDelay")
     @PluginMethod fun testDownloadSpeed(call: PluginCall) = batch(call, "speed")
-    @PluginMethod fun cancelTests(call: PluginCall) = run(call) { tests?.cancel(); null }
+    @PluginMethod fun cancelTests(call: PluginCall) = run(call) {
+        val active = tests
+        active?.cancel()
+        withTimeoutOrNull(3_000L) { active?.join() }
+        null
+    }
 
     private fun batch(call: PluginCall, kind: String) {
         scope.launch {

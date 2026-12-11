@@ -11,6 +11,9 @@ const messages = {
   browser: ['浏览器演示', 'Browser demo'], windows: ['Windows', 'Windows'], android: ['Android', 'Android'],
   linux: ['Linux', 'Linux'], macos: ['macOS', 'macOS'], platform: ['运行平台', 'Platform'],
   loading: ['正在加载…', 'Loading…'], retry: ['重试', 'Retry'], failed: ['操作失败，请重试。', 'Operation failed. Please try again.'],
+  bundledWithApp: ['随应用内置', 'Bundled with app'],
+  updateReadyToInstall: ['更新已验证，点击安装即可继续。', 'Update verified. Tap Install to continue.'],
+  stunTunHint: ['开启 TUN 模式可拦截所有浏览器 UDP 流量中的 WebRTC STUN 请求。', 'Enable TUN mode to intercept WebRTC STUN across all browser UDP traffic.'],
   portInUse: ['端口已被其他程序占用（如 v2rayN），请先关闭冲突程序或在「设置」中修改端口', 'Port is already in use (e.g. by v2rayN). Close the conflicting app or change the port in Settings'],
   coreMissing: ['未找到 sing-box 内核，请先到「设置」页下载安装', 'sing-box core not found. Download it in Settings first'],
   adminRequired: ['开启 TUN 模式需要以管理员身份运行 PrismFlow', 'Run PrismFlow as Administrator to enable TUN mode'],
@@ -182,5 +185,5 @@ export function translate(language: 'zh-CN' | 'en-US'): Translate {
 
 export function logText(message: string, t: Translate): string {
   const key = message.slice(5) as Message
-  return message.startsWith('demo:') && Object.hasOwn(messages, key) ? t(key) : message
+  return message.startsWith('demo:') && Object.prototype.hasOwnProperty.call(messages, key) ? t(key) : message
 }

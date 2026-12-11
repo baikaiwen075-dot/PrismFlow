@@ -22,6 +22,7 @@ export interface TlsSettings {
   fingerprint?: string;
   reality?: RealitySettings;
   disableSni?: boolean;
+  certificatePublicKeySha256?: string[];
 }
 
 export interface TransportSettings {
@@ -30,6 +31,8 @@ export interface TransportSettings {
   host?: string;
   serviceName?: string;
   headers?: Record<string, string>;
+  maxEarlyData?: number;
+  earlyDataHeaderName?: string;
 }
 
 export interface NodeMetrics {
@@ -202,6 +205,7 @@ export interface PlatformInfo {
 
 export interface CoreStatus {
   running: boolean;
+  connecting?: boolean;
   nodeId?: string;
   coreVersion?: string;
   startedAt?: number;
@@ -263,6 +267,7 @@ export interface PersistedState {
   groups: SubscriptionGroup[];
   rules: RoutingRule[];
   scenarios?: ScenarioRule[];
+  routingPresetVersion?: number;
   settings: AppSettings;
   activeNodeId: string | null;
 }
@@ -297,7 +302,7 @@ export interface CoreUpdateCheckResult {
 export interface AppUpdateInstallResult {
   started: boolean;
   version?: string;
-  action: 'restarting' | 'installer_opened' | 'permission_required' | 'up_to_date';
+  action: 'restarting' | 'installer_opened' | 'permission_required' | 'ready_to_install' | 'up_to_date';
 }
 
 export interface UpdateProgressEvent {
@@ -392,6 +397,7 @@ export interface ProbeBatchConfigOptions {
 export interface ProbeBatchConfigResult {
   config: Record<string, unknown>;
   portMap: Array<{ nodeId: string; port: number; tag: string }>;
+  skipped?: Array<{ nodeId: string; error: string }>;
 }
 
 export interface CoreEngineAdapter {
@@ -400,6 +406,7 @@ export interface CoreEngineAdapter {
     node: ProxyNode,
     tag?: string,
     defaults?: Pick<AppSettings, 'hysteria2DefaultUpMbps' | 'hysteria2DefaultDownMbps'>,
+    schema?: SingBoxConfigOptions['schema'],
   ): Record<string, unknown>;
   buildProbeBatchConfig(options: ProbeBatchConfigOptions): ProbeBatchConfigResult;
 }

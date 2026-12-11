@@ -15,3 +15,12 @@ it('fetches a subscription with the requested agent and returns usage metadata',
   });
   await expect(fetchSubscription(url)).rejects.toThrow('HTTP 400');
 });
+
+it('aborts streaming subscription responses that exceed the maximum byte limit', async () => {
+  const port = await listen(createServer((_req, res) => {
+    res.setHeader('Transfer-Encoding', 'chunked');
+    res.end('x'.repeat(2048));
+  }));
+  await expect(fetchSubscription(`http://127.0.0.1:${port}/huge`, 'Mock/1.0', 5000, undefined, 1024))
+    .rejects.toThrow('Subscription response exceeds 16 MB');
+});

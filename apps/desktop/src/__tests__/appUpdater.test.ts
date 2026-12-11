@@ -5,6 +5,16 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { buildWindowsUpdateScript, detectWindowsInstallMode, downloadAndInstallAppUpdate, sha256File } from '../main/services/appUpdater';
 
+async function withWin32Platform<T>(work: () => Promise<T>): Promise<T> {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  try {
+    return await work();
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+  }
+}
+
 describe('appUpdater', () => {
   it('detects NSIS vs portable Windows installations', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pf-mode-'));
@@ -39,7 +49,7 @@ describe('appUpdater', () => {
     expect(portable).toContain('Start-Process -FilePath $execPath');
   });
 
-  it('rejects releases missing SHA256SUMS.txt or missing the target asset checksum entry', async () => {
+  it('rejects releases missing SHA256SUMS.txt or missing the target asset checksum entry', async () => withWin32Platform(async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pf-sha-missing-'));
     try {
       const data = Buffer.from('prismflow-update-fixture');
@@ -69,9 +79,9 @@ describe('appUpdater', () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
-  });
+  }));
 
-  it('computes SHA-256 and rejects tampered update downloads before launching installer', async () => {
+  it('computes SHA-256 and rejects tampered update downloads before launching installer', async () => withWin32Platform(async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pf-sha-'));
     try {
       const sample = join(dir, 'payload.bin');
@@ -110,5 +120,5 @@ describe('appUpdater', () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
-  });
+  }));
 });

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream, existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, win32 } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import {
@@ -34,7 +34,7 @@ export function buildWindowsUpdateScript(options: {
   execPath: string;
   workDir: string;
 }): string {
-  const appDir = dirname(options.execPath);
+  const appDir = win32.dirname(options.execPath);
   const common = [
     '$ErrorActionPreference = "Stop"',
     `$pidToWait = ${Math.max(1, Math.floor(options.pid))}`,

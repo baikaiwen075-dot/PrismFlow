@@ -1,9 +1,14 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { describe, expect, it } from 'vitest';
-import { buildWindowsUpdateScript, detectWindowsInstallMode, downloadAndInstallAppUpdate, sha256File } from '../main/services/appUpdater';
+import {
+  buildWindowsUpdateLauncher, buildWindowsUpdateScript, detectWindowsInstallMode, downloadAndInstallAppUpdate, sha256File,
+} from '../main/services/appUpdater';
+import { runPowerShell, windowsShell } from '../main/services/windowsShell';
 
 async function withWin32Platform<T>(work: () => Promise<T>): Promise<T> {
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
@@ -30,15 +35,16 @@ describe('appUpdater', () => {
 
   it('builds safe NSIS silent-upgrade and portable-swap restart scripts', () => {
     const nsis = buildWindowsUpdateScript({
-      mode: 'nsis', pid: 4242, artifactPath: 'C:\\Temp\\PrismFlow-0.1.5-x64.exe',
+      mode: 'nsis', pid: 4242, artifactPath: 'C:\\Temp\\PrismFlow-0.1.7-x64.exe',
       execPath: 'D:\\Apps\\PrismFlow\\PrismFlow.exe', workDir: 'C:\\Temp\\work',
     });
     expect(nsis).toContain('$pidToWait = 4242');
-    expect(nsis).toContain('ArgumentList "/S"');
+    expect(nsis).toContain('ArgumentList "/S --updated"');
     expect(nsis).toContain('Start-Process -FilePath $execPath');
+    expect(nsis).toContain('prismflow-updater.log');
 
     const portable = buildWindowsUpdateScript({
-      mode: 'portable', pid: 5555, artifactPath: 'C:\\Temp\\[v1]\\PrismFlow-0.1.5-x64.zip',
+      mode: 'portable', pid: 5555, artifactPath: 'C:\\Temp\\[v1]\\PrismFlow-0.1.7-x64.zip',
       execPath: 'D:\\Portable [Test]\\PrismFlow\\PrismFlow.exe', workDir: 'C:\\Temp\\work [1]',
     });
     expect(portable).toContain('Previous PrismFlow process did not exit in time');
@@ -47,6 +53,29 @@ describe('appUpdater', () => {
     expect(portable).not.toContain('Copy-Item -Path ');
     expect(portable).toContain('$backupDir');
     expect(portable).toContain('Start-Process -FilePath $execPath');
+  });
+
+  it('launches a detached hidden PowerShell updater script that actually executes on Windows', async () => {
+    const shell = windowsShell();
+    const launcher = buildWindowsUpdateLauncher(shell.executable, 'C:\\Temp\\dir [1]\\apply-update.ps1', shell.cwd);
+    expect(launcher).toContain('Start-Process -FilePath $ps -ArgumentList $argList -WorkingDirectory $workCwd -WindowStyle Hidden');
+    if (process.platform !== 'win32') return;
+
+    const dir = await mkdtemp(join(tmpdir(), 'pf-launch-'));
+    try {
+      const scriptPath = join(dir, 'apply-update.ps1');
+      const markerPath = join(dir, 'ran.txt');
+      await writeFile(scriptPath, `Set-Content -LiteralPath '${markerPath.replaceAll("'", "''")}' -Value 'LAUNCHED_OK' -Encoding UTF8\r\n`, 'utf8');
+      await runPowerShell(buildWindowsUpdateLauncher(shell.executable, scriptPath, shell.cwd));
+      const deadline = Date.now() + 8_000;
+      while (!existsSync(markerPath) && Date.now() < deadline) {
+        await sleep(100);
+      }
+      expect(existsSync(markerPath)).toBe(true);
+      expect((await readFile(markerPath, 'utf8')).trim()).toBe('LAUNCHED_OK');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it('rejects releases missing SHA256SUMS.txt or missing the target asset checksum entry', async () => withWin32Platform(async () => {

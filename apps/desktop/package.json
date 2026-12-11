@@ -1,6 +1,6 @@
 {
   "name": "@prismflow/desktop",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "private": true,
   "description": "PrismFlow Windows Electron desktop shell",
   "main": "dist/main.cjs",
@@ -12,7 +12,7 @@
     "package:win": "npm --prefix ../.. run build && node scripts/package.mjs"
   },
   "dependencies": {
-    "@prismflow/core": "0.1.6"
+    "@prismflow/core": "0.1.7"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

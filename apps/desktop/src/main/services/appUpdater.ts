@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream, existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -12,7 +11,7 @@ import {
 } from '@prismflow/core';
 import { desktopFetch, type DesktopFetch } from './networkClient';
 import { checkAppUpdate } from './updateChecker';
-import { psString, windowsShell } from './windowsShell';
+import { psString, runPowerShell, windowsShell } from './windowsShell';
 
 export type WindowsInstallMode = 'nsis' | 'portable';
 
@@ -27,6 +26,16 @@ export async function sha256File(filePath: string): Promise<string> {
   return hash.digest('hex');
 }
 
+export function buildWindowsUpdateLauncher(powershellPath: string, scriptPath: string, cwd: string): string {
+  return [
+    `$ps = ${psString(powershellPath)}`,
+    `$scriptPath = ${psString(scriptPath)}`,
+    `$workCwd = ${psString(cwd)}`,
+    `$argList = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $scriptPath + '"'`,
+    'Start-Process -FilePath $ps -ArgumentList $argList -WorkingDirectory $workCwd -WindowStyle Hidden',
+  ].join('\n');
+}
+
 export function buildWindowsUpdateScript(options: {
   mode: WindowsInstallMode;
   pid: number;
@@ -35,31 +44,48 @@ export function buildWindowsUpdateScript(options: {
   workDir: string;
 }): string {
   const appDir = win32.dirname(options.execPath);
+  const processName = win32.basename(options.execPath, win32.extname(options.execPath)) || 'PrismFlow';
   const common = [
     '$ErrorActionPreference = "Stop"',
     `$pidToWait = ${Math.max(1, Math.floor(options.pid))}`,
+    `$processName = ${psString(processName)}`,
     `$artifact = ${psString(options.artifactPath)}`,
     `$execPath = ${psString(options.execPath)}`,
     `$appDir = ${psString(appDir)}`,
     `$workDir = ${psString(options.workDir)}`,
+    '$logPath = Join-Path ([IO.Path]::GetTempPath()) "prismflow-updater.log"',
+    'function Write-UpdateLog([string]$msg) {',
+    '  try { Add-Content -LiteralPath $logPath -Value ("[" + (Get-Date -Format "o") + "] " + $msg) -Encoding UTF8 } catch {}',
+    '}',
+    `Write-UpdateLog "Updater started (mode=${options.mode}, pid=$pidToWait)"`,
     'for ($i = 0; $i -lt 240; $i++) {',
-    '  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }',
+    '  $main = Get-Process -Id $pidToWait -ErrorAction SilentlyContinue',
+    '  $others = @(Get-Process -Name $processName -ErrorAction SilentlyContinue)',
+    '  if (-not $main -and $others.Count -eq 0) { break }',
     '  Start-Sleep -Milliseconds 250',
     '}',
     'if (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {',
+    '  Write-UpdateLog "ERROR: Previous PrismFlow process did not exit in time"',
     '  throw "Previous PrismFlow process did not exit in time"',
     '}',
-    'Start-Sleep -Milliseconds 300',
+    'Start-Sleep -Milliseconds 500',
   ];
 
   if (options.mode === 'nsis') {
     return [
       ...common,
       'try {',
-      '  $proc = Start-Process -FilePath $artifact -ArgumentList "/S" -Wait -PassThru',
+      '  Write-UpdateLog ("Launching NSIS installer: " + $artifact)',
+      '  $proc = Start-Process -FilePath $artifact -ArgumentList "/S --updated" -Wait -PassThru',
+      '  Write-UpdateLog ("NSIS installer exited with code " + $proc.ExitCode)',
       '  if ($proc.ExitCode -eq 0 -and (Test-Path -LiteralPath $execPath)) {',
+      '    Start-Sleep -Milliseconds 500',
+      '    Write-UpdateLog ("Relaunching: " + $execPath)',
       '    Start-Process -FilePath $execPath -WorkingDirectory $appDir',
       '  }',
+      '} catch {',
+      '  Write-UpdateLog ("ERROR: " + $_.Exception.Message)',
+      '  throw',
       '} finally {',
       '  Start-Sleep -Seconds 2',
       '  Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue',
@@ -90,14 +116,19 @@ export function buildWindowsUpdateScript(options: {
     '      Copy-Item -LiteralPath $entry.FullName -Destination $appDir -Recurse -Force',
     '    }',
     '  } catch {',
+    '    Write-UpdateLog ("Portable copy failed, rolling back: " + $_.Exception.Message)',
     '    foreach ($saved in @(Get-ChildItem -LiteralPath $backupDir -Force -ErrorAction SilentlyContinue)) {',
     '      Copy-Item -LiteralPath $saved.FullName -Destination $appDir -Recurse -Force -ErrorAction SilentlyContinue',
     '    }',
     '    throw',
     '  }',
     '  if (Test-Path -LiteralPath $execPath) {',
+    '    Write-UpdateLog ("Relaunching portable: " + $execPath)',
     '    Start-Process -FilePath $execPath -WorkingDirectory $appDir',
     '  }',
+    '} catch {',
+    '  Write-UpdateLog ("ERROR: " + $_.Exception.Message)',
+    '  throw',
     '} finally {',
     '  Start-Sleep -Seconds 2',
     '  Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue',
@@ -217,10 +248,7 @@ export async function downloadAndInstallAppUpdate(options: {
     await writeFile(scriptPath, script, 'utf8');
 
     const shell = windowsShell();
-    const child = spawn(shell.executable, [
-      '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', scriptPath,
-    ], { cwd: shell.cwd, detached: true, stdio: 'ignore', windowsHide: true });
-    child.unref();
+    await runPowerShell(buildWindowsUpdateLauncher(shell.executable, scriptPath, shell.cwd));
     handedOff = true;
 
     emit({ stage: 'restarting', receivedBytes, totalBytes, message: release.latestVersion });

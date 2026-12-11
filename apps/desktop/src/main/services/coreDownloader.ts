@@ -26,7 +26,7 @@ export async function checkCoreUpdate(
   fetcher: DesktopFetch = desktopFetch,
 ): Promise<CoreUpdateCheckResult> {
   const response = await fetcher('https://api.github.com/repos/SagerNet/sing-box/releases/latest', {
-    headers: { 'User-Agent': 'PrismFlow/0.1.6', Accept: 'application/vnd.github+json' },
+    headers: { 'User-Agent': 'PrismFlow/0.1.7', Accept: 'application/vnd.github+json' },
     redirect: 'error',
     signal: AbortSignal.any([AbortSignal.timeout(20_000), ...(signal ? [signal] : [])]),
   });

@@ -1,4 +1,5 @@
 import type { SingBoxConfigOptions } from '../types.js';
+import { CHINA_DIRECT_FALLBACK_DOMAINS } from '../defaults.js';
 
 const FAKE_IP_RANGES = { inet4_range: '198.18.0.0/15', inet6_range: '2001:2::/48' };
 export const LAN_DOMAINS = { domain: ['localhost'], domain_suffix: ['.localhost', '.local', '.lan', '.home.arpa'] };
@@ -74,9 +75,10 @@ export function buildDnsConfig(
     rules.push({ domain: [node.server], action: 'route', server: 'dns-direct' });
   }
   if (settings.bypassLan) rules.push({ ...LAN_DOMAINS, action: 'route', server: 'dns-local' });
-  if (chinaDnsTags.length) {
+  if (settings.routingMode === 'rule' && settings.bypassChina) {
     if (aiDomains.length) rules.push({ domain_suffix: aiDomains, action: 'route', server: 'dns-remote' });
-    rules.push({ rule_set: chinaDnsTags, action: 'route', server: 'dns-direct' });
+    rules.push({ domain_suffix: CHINA_DIRECT_FALLBACK_DOMAINS, action: 'route', server: 'dns-direct' });
+    if (chinaDnsTags.length) rules.push({ rule_set: chinaDnsTags, action: 'route', server: 'dns-direct' });
   }
   if (settings.fakeIpEnabled) {
     servers.push(modern

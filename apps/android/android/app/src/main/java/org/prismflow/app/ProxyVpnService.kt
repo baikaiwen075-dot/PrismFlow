@@ -11,7 +11,12 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.drawable.Icon
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.VpnService
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.service.quicksettings.TileService
@@ -26,7 +31,9 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Locale
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 private val jsonWriteSeq = AtomicLong(0L)
@@ -115,11 +122,13 @@ internal fun routingConfigFingerprint(state: JSONObject?): String {
 internal fun JSONArray.strings(): List<String> = (0 until length()).map(::getString)
 
 class ProxyVpnService : VpnService() {
-    private val worker = Executors.newSingleThreadExecutor()
+    private val main = Handler(Looper.getMainLooper())
+    private val tunnelLock = Any()
+    @Volatile private var stopping = false
     private val notifications by lazy { checkNotNull(getSystemService(NotificationManager::class.java)) }
     private var core: Closeable? = null
     private var tunnel: ParcelFileDescriptor? = null
-    private var perApp = JSONObject()
+    @Volatile private var perApp = JSONObject()
 
     override fun onCreate() {
         super.onCreate()
@@ -151,15 +160,15 @@ class ProxyVpnService : VpnService() {
                     check(!file.isFile || file.delete() || !file.exists()) { "Could not clear rule-set cache" }
                 }
                 if (shouldStart) {
-                    check(prepare(this) == null)
+                    check(!stopping && prepare(this) == null)
                     val session = checkNotNull(readJson(SESSION))
                     val nodeName = session.optString("nodeName")
                     val language = session.optString("language")
-                    runCatching { notifications.notify(NOTIFICATION, notification(false, nodeName, language)) }
+                    postNotification(false, nodeName, language)
                     val config = session.getString("configJson")
                     perApp = session.getJSONObject("perApp")
                     core = LibboxAdapter.start(this, config, this)
-                    check(tunnel != null) { "A TUN inbound is required" }
+                    check(!stopping && synchronized(tunnelLock) { tunnel != null }) { "A TUN inbound is required" }
                     status = JSONObject().put("running", true).put("pid", Process.myPid())
                         .put("nodeId", session.getString("nodeId")).put("startedAt", System.currentTimeMillis())
                 }
@@ -168,11 +177,12 @@ class ProxyVpnService : VpnService() {
                 status = JSONObject().put("running", false).put("error", "VPN operation failed")
                 emitLog("VPN operation failed. Check the node, TUN settings and libbox version.", "error")
             } finally {
-                publish(status.put("request", request))
-                if (status.optBoolean("running")) {
+                val published = runCatching { publish(status.put("request", request)) }.isSuccess
+                if (published && !stopping && status.optBoolean("running")) {
                     // Publish before posting so a concurrent permission callback can always re-post.
                     runCatching { refreshNotification() }
                 } else {
+                    if (!published) closeCore()
                     stopSelf(startId)
                 }
             }
@@ -182,14 +192,21 @@ class ProxyVpnService : VpnService() {
 
     private fun refreshNotification() {
         val session = checkNotNull(readJson(SESSION))
-        notifications.notify(NOTIFICATION,
-            notification(true, session.optString("nodeName"), session.optString("language")))
+        postNotification(true, session.optString("nodeName"), session.optString("language"))
+    }
+
+    private fun postNotification(connected: Boolean, nodeName: String, language: String) {
+        main.post {
+            if (!stopping) runCatching {
+                notifications.notify(NOTIFICATION, notification(connected, nodeName, language))
+            }
+        }
     }
 
     private fun publish(status: JSONObject) {
         writeJson(STATUS, status)
-        sendBroadcast(Intent(STATUS_CHANGED).setPackage(packageName))
-        TileService.requestListeningState(this, ComponentName(this, ProxyTileService::class.java))
+        runCatching { sendBroadcast(Intent(STATUS_CHANGED).setPackage(packageName)) }
+        runCatching { TileService.requestListeningState(this, ComponentName(this, ProxyTileService::class.java)) }
     }
 
     private fun notification(connected: Boolean, nodeName: String = "", language: String = ""): Notification {
@@ -243,10 +260,25 @@ class ProxyVpnService : VpnService() {
                 try { builder.addDisallowedApplication(name) } catch (_: PackageManager.NameNotFoundException) { }
             }
         }
-        val descriptor = checkNotNull(builder.establish()) { "VPN consent revoked" }
-        tunnel?.close()
-        tunnel = descriptor
-        return descriptor.fd
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false)
+        val connectivity = checkNotNull(getSystemService(ConnectivityManager::class.java))
+        // Serialize snapshot + establish with callbacks so a handover cannot get lost in between.
+        return synchronized(tunnelLock) {
+            check(!stopping)
+            connectivity.physicalNetworks().best()?.let { builder.setUnderlyingNetworks(arrayOf(it)) }
+            val descriptor = checkNotNull(builder.establish()) { "VPN consent revoked" }
+            runCatching { tunnel?.close() }
+            tunnel = descriptor
+            descriptor.fd
+        }
+    }
+
+    internal fun updateUnderlyingNetwork(network: Network?) {
+        synchronized(tunnelLock) {
+            if (tunnel != null && !stopping) {
+                runCatching { setUnderlyingNetworks(network?.let { arrayOf(it) }) }
+            }
+        }
     }
 
     internal fun emitLog(message: String, level: String = "info") {
@@ -254,27 +286,37 @@ class ProxyVpnService : VpnService() {
     }
 
     private fun closeCore() {
+        // Never hold tunnelLock while libbox waits for a network callback to finish.
+        val descriptor = synchronized(tunnelLock) { tunnel.also { tunnel = null } }
         runCatching { core?.close() }
         core = null
-        runCatching { tunnel?.close() }
-        tunnel = null
+        runCatching { descriptor?.close() }
     }
 
     override fun onRevoke() {
-        startService(command(this, STOP))
+        // Android can revoke consent on a binder thread, with background service starts restricted.
+        stopping = true
+        super.onRevoke()
     }
 
     override fun onDestroy() {
+        stopping = true
+        stopForeground(STOP_FOREGROUND_REMOVE)
         worker.execute {
             closeCore()
-            val last = readJson(STATUS)
-            if (last?.optBoolean("running") == true) publish(last.put("running", false))
+            runCatching {
+                val last = readJson(STATUS)
+                if (last?.optBoolean("running") == true) publish(last.put("running", false))
+            }
         }
-        worker.shutdown()
         super.onDestroy()
     }
 
     companion object {
+        // A newly created service must wait for the previous service's asynchronous shutdown.
+        private val worker = ThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS, LinkedBlockingQueue<Runnable>()).apply {
+            allowCoreThreadTimeOut(true)
+        }
         private const val CHANNEL = "proxy-vpn"
         private const val NOTIFICATION = 1
         internal const val START = "org.prismflow.app.START"

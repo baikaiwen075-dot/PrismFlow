@@ -67,7 +67,7 @@ Android 设备需运行 Android 8.0（API 26）或更高版本。构建需安装
 
 ### Releases · 发布
 
-推送 `v*` 标签会触发多平台构建。也可以从该标签手动运行 Release 工作流。工作流发布 Windows 安装包与便携包、Android 调试签名 APK 和 `SHA256SUMS.txt`。APK 使用构建环境的调试密钥，跨构建覆盖安装需要签名一致。
+推送 `v*` 标签或在该标签上手动运行 Release 工作流时，工作流会先核对版本，再构建 Windows 安装包与便携包、Android 正式签名 APK，并发布这些文件和 `SHA256SUMS.txt`。标签构建缺少 Android 签名配置时会停止发布。手动构建分支时可生成仅供测试的调试 APK。
 
 ## Privacy & License · 隐私与开源
 

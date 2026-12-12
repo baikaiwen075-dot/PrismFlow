@@ -144,6 +144,15 @@ describe('UDP-only node metrics', () => {
 });
 
 describe('core defaults', () => {
+  it('normalizes damaged or duplicate per-app selections without dropping a valid mode', () => {
+    const load = (perAppProxy: unknown) =>
+      normalizePersistedState({ ...createInitialState(), settings: { perAppProxy } }).settings.perAppProxy;
+    expect(load({ mode: 'include', packages: null })).toEqual({ mode: 'include', packages: [] });
+    expect(load({ mode: 'unknown', packages: 'net.example.app' })).toEqual({ mode: 'all', packages: [] });
+    expect(load({ mode: 'exclude', packages: [' net.example.app ', 42, '', 'net.example.app', 'net.example.B'] }))
+      .toEqual({ mode: 'exclude', packages: ['net.example.app', 'net.example.B'] });
+  });
+
   it('fills missing and blank update repos and keeps custom repos and HTTPS probe URLs', () => {
     const state = createInitialState();
     expect(state.settings.delayTestUrl).toBe('http://www.gstatic.com/generate_204');

@@ -11,8 +11,8 @@ android {
         applicationId = "org.prismflow.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.1.7"
+        versionCode = 9
+        versionName = "0.1.8"
     }
 
     val keystore = System.getenv("ANDROID_KEYSTORE_PATH")
@@ -53,6 +53,7 @@ android {
 kotlin { jvmToolchain(21) }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation(project(":capacitor-android"))
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.core:core-ktx:1.15.0")

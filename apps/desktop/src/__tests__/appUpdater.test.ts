@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildWindowsUpdateLauncher, buildWindowsUpdateScript, detectWindowsInstallMode, downloadAndInstallAppUpdate, sha256File,
 } from '../main/services/appUpdater';
-import { runPowerShell, windowsShell } from '../main/services/windowsShell';
+import { psString, runPowerShell, windowsShell } from '../main/services/windowsShell';
 
 async function withWin32Platform<T>(work: () => Promise<T>): Promise<T> {
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
@@ -33,13 +33,16 @@ describe('appUpdater', () => {
     }
   });
 
-  it('builds safe NSIS silent-upgrade and portable-swap restart scripts', () => {
+  it('builds safe NSIS silent-upgrade and portable-swap restart scripts', async () => {
     const nsis = buildWindowsUpdateScript({
       mode: 'nsis', pid: 4242, artifactPath: 'C:\\Temp\\PrismFlow-0.1.7-x64.exe',
       execPath: 'D:\\Apps\\PrismFlow\\PrismFlow.exe', workDir: 'C:\\Temp\\work',
     });
     expect(nsis).toContain('$pidToWait = 4242');
     expect(nsis).toContain('ArgumentList "/S --updated"');
+    expect(nsis).toContain('if ($proc.ExitCode -ne 0) { throw');
+    expect(nsis).toContain('if ($main -or $others.Count -ne 0)');
+    expect(nsis).toContain('$PSCommandPath + ".ready"');
     expect(nsis).toContain('Start-Process -FilePath $execPath');
     expect(nsis).toContain('prismflow-updater.log');
 
@@ -52,7 +55,14 @@ describe('appUpdater', () => {
     expect(portable).toContain('Copy-Item -LiteralPath $entry.FullName');
     expect(portable).not.toContain('Copy-Item -Path ');
     expect(portable).toContain('$backupDir');
+    expect(portable).toContain('Rollback incomplete');
+    expect(portable).toContain('if (-not $exe) { throw');
     expect(portable).toContain('Start-Process -FilePath $execPath');
+    if (process.platform === 'win32') {
+      for (const script of [nsis, portable]) {
+        await runPowerShell(`[scriptblock]::Create(${psString(script)}) | Out-Null`);
+      }
+    }
   });
 
   it('launches a detached hidden PowerShell updater script that actually executes on Windows', async () => {
@@ -61,12 +71,17 @@ describe('appUpdater', () => {
     expect(launcher).toContain('Start-Process -FilePath $ps -ArgumentList $argList -WorkingDirectory $workCwd -WindowStyle Hidden');
     if (process.platform !== 'win32') return;
 
-    const dir = await mkdtemp(join(tmpdir(), 'pf-launch-'));
+    const dir = await mkdtemp(join(tmpdir(), "pf-launch 用户's [1] "));
     try {
       const scriptPath = join(dir, 'apply-update.ps1');
       const markerPath = join(dir, 'ran.txt');
-      await writeFile(scriptPath, `Set-Content -LiteralPath '${markerPath.replaceAll("'", "''")}' -Value 'LAUNCHED_OK' -Encoding UTF8\r\n`, 'utf8');
+      await writeFile(scriptPath, [
+        '\uFEFF[IO.File]::WriteAllText(($PSCommandPath + ".ready"), "ready")',
+        'Start-Sleep -Milliseconds 300',
+        `Set-Content -LiteralPath ${psString(markerPath)} -Value 'LAUNCHED_OK' -Encoding UTF8`,
+      ].join('\r\n'), 'utf8');
       await runPowerShell(buildWindowsUpdateLauncher(shell.executable, scriptPath, shell.cwd));
+      expect(existsSync(scriptPath + '.ready')).toBe(true);
       const deadline = Date.now() + 8_000;
       while (!existsSync(markerPath) && Date.now() < deadline) {
         await sleep(100);
@@ -78,7 +93,40 @@ describe('appUpdater', () => {
     }
   });
 
-  it('rejects releases missing SHA256SUMS.txt or missing the target asset checksum entry', async () => withWin32Platform(async () => {
+  it('rejects a worker that exits before it is ready to take over the update', async () => {
+    const shell = windowsShell();
+    const dir = await mkdtemp(join(tmpdir(), 'pf-launch-failure-'));
+    try {
+      const scriptPath = join(dir, 'apply-update.ps1');
+      const launcher = buildWindowsUpdateLauncher(shell.executable, scriptPath, shell.cwd);
+      expect(launcher).toContain('Updater failed to start');
+      if (process.platform === 'win32') {
+        await writeFile(scriptPath, 'exit 42\r\n', 'utf8');
+        await expect(runPowerShell(launcher)).rejects.toThrow(/Updater failed to start/);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects releases missing SHA256SUMS.txt before downloading the package', async () => withWin32Platform(async () => {
+    const repo = 'example/prismflow-test';
+    const prefix = `https://github.com/${repo}/releases/`;
+    await expect(downloadAndInstallAppUpdate({
+      currentVersion: '0.1.4', repo, arch: 'x64',
+      execPath: join(tmpdir(), 'pf-example', 'PrismFlow.exe'), isPackaged: true,
+      fetcher: async (input) => {
+        if (!String(input).endsWith('/releases/latest')) throw new Error('Unexpected artifact download');
+        return Response.json({
+          tag_name: 'v0.2.0',
+          html_url: prefix + 'tag/v0.2.0',
+          assets: [{ name: 'PrismFlow-x64.zip', size: 1024, browser_download_url: prefix + 'download/v0.2.0/PrismFlow-x64.zip' }],
+        });
+      },
+    })).rejects.toThrow(/missing SHA256SUMS/);
+  }));
+
+  it('rejects releases missing the target asset checksum entry', async () => withWin32Platform(async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pf-sha-missing-'));
     try {
       const data = Buffer.from('prismflow-update-fixture');

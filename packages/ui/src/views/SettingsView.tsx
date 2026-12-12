@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { ChevronDown, Search } from 'lucide-react'
 import { DEFAULT_UPDATE_REPO, isValidGithubRepo, type AppSettings, type InstalledAppInfo } from '@prismflow/core'
 import { validMirrorPrefix, validSettings, validUrlTestInterval } from '../backup'
@@ -8,6 +8,7 @@ import { TestUrlPickerModal, type TestUrlKind } from '../components/TestUrlPicke
 import { UpdateCenterCard } from '../components/UpdateCenterCard'
 import { Button, Empty, Field, PageTitle, Panel, Switch } from '../components/ui'
 import type { Message } from '../i18n'
+import { excludeCommonCnApps } from '../perAppProxy'
 import { UiError, usePrism } from '../usePrism'
 import './settings.css'
 
@@ -17,7 +18,7 @@ const testPanels = [
 ] as const
 
 export function SettingsView() {
-  const { state, t, platform, bridge, busy, run, changeSettings, setNotice, report } = usePrism()
+  const { state, t, platform, bridge, busy, run, changeSettings, notice, setNotice, report } = usePrism()
   const [patch, setPatch] = useState<Partial<AppSettings>>({})
   const [admin, setAdmin] = useState<boolean>()
   const [coreVersion, setCoreVersion] = useState<string | null>()
@@ -41,6 +42,9 @@ export function SettingsView() {
   }, [bridge, windows, android])
 
   function set<K extends keyof AppSettings>(key: K, value: AppSettings[K]) {
+    if (key === 'perAppProxy' && (notice?.key === 'commonCnAppsExcluded' || notice?.key === 'noCommonCnAppsFound')) {
+      setNotice(undefined)
+    }
     setPatch((current) => ({ ...current, [key]: value }))
   }
 
@@ -77,8 +81,20 @@ export function SettingsView() {
     }
   }
 
-  const matchingApps = apps?.filter((app) => (app.label + ' ' + app.packageName).toLowerCase().includes(appSearch.trim().toLowerCase()))
   const appSettings = settings.perAppProxy
+  const selectedApps = useMemo(() => new Set(appSettings.packages), [appSettings.packages])
+  const matchingApps = useMemo(() => {
+    const query = appSearch.trim().toLowerCase()
+    return query ? apps?.filter((app) => (app.label + ' ' + app.packageName).toLowerCase().includes(query)) : apps
+  }, [apps, appSearch])
+
+  function excludeInstalledApps() {
+    if (!apps) return
+    const result = excludeCommonCnApps(appSettings, apps)
+    if (!result) { setNotice({ key: 'noCommonCnAppsFound' }); return }
+    set('perAppProxy', result.config)
+    setNotice({ key: 'commonCnAppsExcluded', detail: String(result.count) })
+  }
 
   return <>
     <PageTitle title={t('settings')} />
@@ -141,16 +157,24 @@ export function SettingsView() {
           <p className="muted settings-note">{t('androidTunMtuHint')}</p>
         </Panel>}
         {android && <Panel title={t('perApp')}>
-          <Field label={t('perApp')}><select value={appSettings.mode} onChange={(event) =>
-            set('perAppProxy', { ...appSettings, mode: event.target.value as typeof appSettings.mode })}>
-            <option value="all">{t('allApps')}</option><option value="include">{t('includeApps')}</option><option value="exclude">{t('excludeApps')}</option>
-          </select></Field>
+          <div className="app-proxy-mode">
+            <select aria-label={t('perApp')} value={appSettings.mode} onChange={(event) =>
+              set('perAppProxy', { ...appSettings, mode: event.target.value as typeof appSettings.mode })}>
+              <option value="all">{t('allApps')}</option><option value="include">{t('includeApps')}</option><option value="exclude">{t('excludeApps')}</option>
+            </select>
+            <span className="pill" aria-live="polite">{t('selected')} {selectedApps.size}</span>
+          </div>
           <div className="app-picker">
+            <div className="app-proxy-actions">
+              <Button disabled={!apps || busy} onClick={excludeInstalledApps}>{t('excludeCommonCnApps')}</Button>
+              <Button disabled={!selectedApps.size || busy} onClick={() =>
+                set('perAppProxy', { ...appSettings, packages: [] })}>{t('clearSelectedApps')}</Button>
+            </div>
             <label className="search"><Search size={16} /><input value={appSearch} aria-label={t('searchApps')} placeholder={t('searchApps')}
               onChange={(event) => setAppSearch(event.target.value)} /></label>
             {matchingApps?.length ? <fieldset className="app-list" disabled={appSettings.mode === 'all'} aria-label={t('apps')}>
               {matchingApps.map((app) => <label key={app.packageName} className="installed-app">
-                <input type="checkbox" checked={appSettings.packages.includes(app.packageName)} onChange={(event) => set('perAppProxy', {
+                <input type="checkbox" checked={selectedApps.has(app.packageName)} onChange={(event) => set('perAppProxy', {
                   ...appSettings, packages: event.target.checked ? [...appSettings.packages, app.packageName] : appSettings.packages.filter((name) => name !== app.packageName),
                 })} /><span><strong>{app.label}</strong><small>{app.packageName}</small></span>
               </label>)}

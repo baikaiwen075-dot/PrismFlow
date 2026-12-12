@@ -42,7 +42,7 @@ jobs:
 
   build-windows:
     needs: [verify-release]
-    if: always() && (github.event_name == 'workflow_dispatch' || (github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && needs.verify-release.result == 'success'))
+    if: ${{ !cancelled() && (needs.verify-release.result == 'success' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch')) }}
     runs-on: windows-latest
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
@@ -72,7 +72,7 @@ jobs:
 
   build-android:
     needs: [verify-release]
-    if: always() && (github.event_name == 'workflow_dispatch' || (github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && needs.verify-release.result == 'success'))
+    if: ${{ !cancelled() && (needs.verify-release.result == 'success' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch')) }}
     runs-on: ubuntu-latest
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
@@ -135,14 +135,15 @@ jobs:
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
             test -s "$ANDROID_KEYSTORE_PATH"
             unset ANDROID_KEYSTORE_BASE64
-            gradle --no-daemon :app:assembleRelease
+            gradle --no-daemon :app:testDebugUnitTest :app:assembleRelease
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify app/build/outputs/apk/release/app-release.apk
             cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/PrismFlow-android.apk"
           elif [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
             echo "::error::ANDROID_KEYSTORE_* secrets are required for tagged releases; refusing to publish an ephemerally signed debug APK."
             exit 1
           else
             echo "::warning::ANDROID_KEYSTORE_* secrets not configured; building CI-only debug APK."
-            gradle --no-daemon :app:assembleDebug
+            gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
             cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/PrismFlow-android-debug.apk"
           fi
       - name: Remove Android signing keystore

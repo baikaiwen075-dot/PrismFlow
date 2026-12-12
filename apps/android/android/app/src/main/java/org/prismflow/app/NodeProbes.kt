@@ -33,21 +33,6 @@ internal object NodeProbes {
     private val speedClient = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
         .retryOnConnectionFailure(false).build()
 
-    private suspend fun <T> withCancellationHook(onCancel: () -> Unit, block: suspend () -> T): T {
-        val handle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) runCatching { onCancel() }
-        }
-        return try {
-            currentCoroutineContext().ensureActive()
-            block()
-        } catch (error: Throwable) {
-            currentCoroutineContext().ensureActive()
-            throw error
-        } finally {
-            handle?.dispose()
-        }
-    }
-
     suspend fun tcping(node: JSONObject, timeout: Int): JSONObject {
         if (node.getString("protocol") in listOf("hysteria2", "tuic", "wireguard")) {
             return JSONObject().put("latencyMs", 0).put("unsupported", true)
@@ -67,64 +52,63 @@ internal object NodeProbes {
         require(inbound.getString("listen") == loopback.hostAddress && inbound.getString("type") == "mixed")
         val port = ServerSocket(0, 1, loopback).use { it.localPort }
         inbound.put("listen_port", port)
-        LibboxAdapter.start(context, config.toString()).use { core ->
-            return withCancellationHook({ core.close() }) {
-                val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress(loopback, port))
-                if (speed) {
-                    val client = speedClient.newBuilder().proxy(proxy)
-                        .connectTimeout(timeout.toLong(), TimeUnit.MILLISECONDS)
-                        .readTimeout(timeout.toLong(), TimeUnit.MILLISECONDS).build()
-                    val request = Request.Builder().url(url).header("Accept-Encoding", "identity").build()
-                    val call = client.newCall(request)
-                    withCancellationHook({ call.cancel() }) {
-                        call.execute().use { response ->
-                            check(response.isSuccessful) { "Probe returned an HTTP error" }
-                            download(checkNotNull(response.body), minOf(timeout, 8_000).toLong())
-                        }
+        return LibboxAdapter.start(context, config.toString()).use {
+            currentCoroutineContext().ensureActive()
+            val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress(loopback, port))
+            if (speed) {
+                val client = speedClient.newBuilder().proxy(proxy)
+                    .connectTimeout(timeout.toLong(), TimeUnit.MILLISECONDS)
+                    .readTimeout(timeout.toLong(), TimeUnit.MILLISECONDS).build()
+                val request = Request.Builder().url(url).header("Accept-Encoding", "identity").build()
+                val call = client.newCall(request)
+                withCancellationHook({ call.cancel() }) { job ->
+                    call.execute().use { response ->
+                        check(response.isSuccessful) { "Probe returned an HTTP error" }
+                        download(checkNotNull(response.body), minOf(timeout, 8_000).toLong(), job)
                     }
-                } else {
-                    fun connect() = (url.openConnection(proxy) as HttpURLConnection).apply {
-                        instanceFollowRedirects = false
-                        connectTimeout = timeout
-                        readTimeout = timeout
-                        setRequestProperty("Accept-Encoding", "identity")
-                    }
+                }
+            } else {
+                fun connect() = (url.openConnection(proxy) as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = timeout
+                    readTimeout = timeout
+                    setRequestProperty("Accept-Encoding", "identity")
+                }
 
-                    val warmUp = connect()
-                    try {
-                        val warmLatency = withCancellationHook({ warmUp.disconnect() }) {
-                            val started = SystemClock.elapsedRealtime()
-                            checkResponse(warmUp)
-                            val elapsed = SystemClock.elapsedRealtime() - started
-                            warmUp.inputStream.use { stream ->
-                                val buffer = ByteArray(4096)
-                                while (true) {
-                                    currentCoroutineContext().ensureActive()
-                                    if (SystemClock.elapsedRealtime() - started >= timeout) throw IOException("Probe timed out")
-                                    if (stream.read(buffer) < 0) break
-                                }
+                val warmUp = connect()
+                try {
+                    val warmLatency = withCancellationHook({ warmUp.disconnect() }) { job ->
+                        val started = SystemClock.elapsedRealtime()
+                        checkResponse(warmUp)
+                        val elapsed = SystemClock.elapsedRealtime() - started
+                        warmUp.inputStream.use { stream ->
+                            val buffer = ByteArray(4096)
+                            while (true) {
+                                job.ensureActive()
+                                if (SystemClock.elapsedRealtime() - started >= timeout) throw IOException("Probe timed out")
+                                if (stream.read(buffer) < 0) break
                             }
-                            elapsed
                         }
-                        currentCoroutineContext().ensureActive()
-                        val latency = try {
-                            val second = connect()
-                            withCancellationHook({ second.disconnect() }) {
-                                second.useConnection {
-                                    val measured = SystemClock.elapsedRealtime()
-                                    checkResponse(it)
-                                    SystemClock.elapsedRealtime() - measured
-                                }
-                            }
-                        } catch (error: CancellationException) {
-                            throw error
-                        } catch (_: IOException) {
-                            warmLatency
-                        }
-                        JSONObject().put("latencyMs", latency.coerceAtLeast(1))
-                    } finally {
-                        warmUp.disconnect()
+                        elapsed
                     }
+                    currentCoroutineContext().ensureActive()
+                    val latency = try {
+                        val second = connect()
+                        withCancellationHook({ second.disconnect() }) {
+                            second.useConnection {
+                                val measured = SystemClock.elapsedRealtime()
+                                checkResponse(it)
+                                SystemClock.elapsedRealtime() - measured
+                            }
+                        }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: IOException) {
+                        warmLatency
+                    }
+                    JSONObject().put("latencyMs", latency.coerceAtLeast(1))
+                } finally {
+                    warmUp.disconnect()
                 }
             }
         }
@@ -134,7 +118,7 @@ internal object NodeProbes {
         if (connection.responseCode !in 200..299) throw IOException("Probe returned an HTTP error")
     }
 
-    private suspend fun download(body: ResponseBody, windowMs: Long): JSONObject {
+    private fun download(body: ResponseBody, windowMs: Long, job: Job): JSONObject {
         val rampMs = 1_200L
         val peakWindowMs = 500L
         val started = SystemClock.elapsedRealtime()
@@ -149,7 +133,7 @@ internal object NodeProbes {
         var peakBytes = 0L
         try {
             while (SystemClock.elapsedRealtime() - started < windowMs) {
-                currentCoroutineContext().ensureActive()
+                job.ensureActive()
                 val count = stream.read(buffer)
                 val elapsed = SystemClock.elapsedRealtime() - started
                 if (count < 0 || elapsed >= windowMs) break
@@ -166,7 +150,7 @@ internal object NodeProbes {
         } catch (error: InterruptedIOException) {
             if (bytes == 0L || SystemClock.elapsedRealtime() - started < windowMs) throw error
         }
-        currentCoroutineContext().ensureActive()
+        job.ensureActive()
         check(bytes > 0) { "No bytes received" }
         val elapsed = minOf(windowMs, SystemClock.elapsedRealtime() - started)
         val throughput = if (elapsed > 2_000) rate(sustainedBytes, elapsed - rampMs) else rate(bytes, elapsed)

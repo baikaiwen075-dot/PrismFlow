@@ -26,7 +26,7 @@ export async function checkCoreUpdate(
   fetcher: DesktopFetch = desktopFetch,
 ): Promise<CoreUpdateCheckResult> {
   const response = await fetcher('https://api.github.com/repos/SagerNet/sing-box/releases/latest', {
-    headers: { 'User-Agent': 'PrismFlow/0.1.7', Accept: 'application/vnd.github+json' },
+    headers: { 'User-Agent': 'PrismFlow/0.1.8', Accept: 'application/vnd.github+json' },
     redirect: 'error',
     signal: AbortSignal.any([AbortSignal.timeout(20_000), ...(signal ? [signal] : [])]),
   });
@@ -58,7 +58,7 @@ export async function downloadCore(
   if (process.platform !== 'win32') throw new Error('Core download is supported on Windows');
   if (version && !/^v?\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version)) throw new Error('Invalid sing-box version');
   const endpoint = version ? `tags/v${version.replace(/^v/, '')}` : 'latest';
-  const headers = { 'User-Agent': 'PrismFlow/0.1.0' };
+  const headers = { 'User-Agent': 'PrismFlow/0.1.8' };
   const response = await fetcher(`https://api.github.com/repos/SagerNet/sing-box/releases/${endpoint}`, {
     headers, redirect: 'error', signal: AbortSignal.any([AbortSignal.timeout(30_000), ...(signal ? [signal] : [])]),
   });

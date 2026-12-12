@@ -2,6 +2,7 @@ import type {
   CoreEngineAdapter, ProbeBatchConfigOptions, ProbeBatchConfigResult, RoutingRule,
   ProxyNode, RouteTarget, SingBoxConfigOptions,
 } from '../types.js';
+import { CHINA_DIRECT_FALLBACK_DOMAINS } from '../defaults.js';
 import { applyRuleSetMirror, geoRuleSetKey, isValidRuleSetUrl, resolveRuleSetSourceUrl } from '../utils/semver.js';
 import { buildDnsConfig, DIRECT_DNS_RESOLVER, LAN_DOMAINS } from './dns.js';
 import { buildOutboundFromNode, buildWireGuardEndpoint, isUsableSecondaryNode } from './outbound.js';
@@ -225,6 +226,7 @@ function buildRouting(
       if (domains.length) routeRules.push({ domain_suffix: domains, ...action });
     }
     if (settings.bypassChina) {
+      routeRules.push({ domain_suffix: CHINA_DIRECT_FALLBACK_DOMAINS, ...routeTo('direct') });
       const urls = settings.chinaRuleSetUrls ?? CHINA_RULE_SETS;
       const isGeosite = (source: URL) => geoRuleSetKey(source.pathname)?.startsWith('geosite-') === true;
       const domainTags = tagsFor(urls, isGeosite);

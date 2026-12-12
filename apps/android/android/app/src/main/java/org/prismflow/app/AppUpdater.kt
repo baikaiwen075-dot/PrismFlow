@@ -28,7 +28,7 @@ internal object AppUpdater {
     private val inFlight = AtomicBoolean(false)
     private val baseClient = OkHttpClient.Builder()
         .followRedirects(true)
-        .followSslRedirects(true)
+        .followSslRedirects(false)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .build()
@@ -65,6 +65,7 @@ internal object AppUpdater {
 
     private fun isRepoReleaseDownloadUrl(rawUrl: String, repo: String): Boolean {
         val parsed = rawUrl.toHttpUrlOrNull() ?: return false
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return false
         if (!parsed.isHttps || !parsed.host.equals("github.com", ignoreCase = true) || parsed.port != 443) return false
         val parts = repo.split('/')
         if (parts.size != 2) return false
@@ -157,7 +158,8 @@ internal object AppUpdater {
                     if (!isRepoReleaseDownloadUrl(url, repo)) continue
                     if (name == "SHA256SUMS.txt") {
                         checksumUrl = url
-                    } else if (name.endsWith(".apk", ignoreCase = true) && !name.contains("debug", ignoreCase = true)) {
+                    } else if (name.endsWith(".apk", ignoreCase = true) &&
+                        !name.contains("debug", ignoreCase = true) && !name.contains("unsigned", ignoreCase = true)) {
                         if (apkUrl == null) {
                             apkName = name
                             apkUrl = url

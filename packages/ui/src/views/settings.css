@@ -54,6 +54,32 @@
   margin-top: 12px;
 }
 
+.app-proxy-mode,
+.app-proxy-actions {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+}
+
+.app-proxy-mode .pill {
+  background: var(--canvas-white);
+  font-variant-numeric: tabular-nums;
+}
+
+.app-picker { grid-template-columns: minmax(0, 1fr); }
+.app-list { min-width: 0; }
+
+.app-proxy-actions .button {
+  align-self: stretch;
+  padding: 6px 10px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  background: var(--canvas-white);
+}
+
+.app-proxy-actions .button:first-child { color: var(--accent); }
+
 .test-url-list {
   display: grid;
   gap: 5px;

@@ -19,11 +19,16 @@ class ProxyTileService : TileService() {
     }
 
     private fun toggle() {
-        if (ProxyVpnService.status(this).optBoolean("running")) {
-            startService(ProxyVpnService.command(this, ProxyVpnService.STOP))
-        } else if (VpnService.prepare(this) == null && hasSavedSession()) {
-            startForegroundService(ProxyVpnService.command(this, ProxyVpnService.START))
-        } else {
+        val sent = runCatching {
+            when {
+                ProxyVpnService.status(this).optBoolean("running") ->
+                    startService(ProxyVpnService.command(this, ProxyVpnService.STOP))
+                VpnService.prepare(this) == null && hasSavedSession() ->
+                    startForegroundService(ProxyVpnService.command(this, ProxyVpnService.START))
+                else -> null
+            }
+        }.getOrNull()
+        if (sent == null) {
             val intent = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             if (Build.VERSION.SDK_INT >= 34) {
                 startActivityAndCollapse(PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE))
@@ -47,11 +52,10 @@ class ProxyTileService : TileService() {
 
     private fun refresh() {
         qsTile?.apply {
-            state = if (ProxyVpnService.status(this@ProxyTileService).optBoolean("running")) {
-                Tile.STATE_ACTIVE
-            } else {
-                Tile.STATE_INACTIVE
-            }
+            state = runCatching {
+                if (ProxyVpnService.status(this@ProxyTileService).optBoolean("running")) Tile.STATE_ACTIVE
+                else Tile.STATE_INACTIVE
+            }.getOrDefault(Tile.STATE_UNAVAILABLE)
             updateTile()
         }
     }

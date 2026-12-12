@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream, existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, win32 } from 'node:path';
 import { Readable, Transform } from 'node:stream';
@@ -32,7 +32,14 @@ export function buildWindowsUpdateLauncher(powershellPath: string, scriptPath: s
     `$scriptPath = ${psString(scriptPath)}`,
     `$workCwd = ${psString(cwd)}`,
     `$argList = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $scriptPath + '"'`,
-    'Start-Process -FilePath $ps -ArgumentList $argList -WorkingDirectory $workCwd -WindowStyle Hidden',
+    // A successful Start-Process does not mean PowerShell actually loaded the script.
+    '$updater = Start-Process -FilePath $ps -ArgumentList $argList -WorkingDirectory $workCwd -WindowStyle Hidden -PassThru -ErrorAction Stop',
+    'for ($i = 0; $i -lt 150; $i++) {',
+    '  $exited = $updater.WaitForExit(100)',
+    '  if ([IO.File]::Exists($scriptPath + ".ready")) { return }',
+    '  if ($exited) { throw ("Updater failed to start, exit code " + $updater.ExitCode) }',
+    '}',
+    'throw "Updater startup timed out"',
   ].join('\n');
 }
 
@@ -57,54 +64,32 @@ export function buildWindowsUpdateScript(options: {
     'function Write-UpdateLog([string]$msg) {',
     '  try { Add-Content -LiteralPath $logPath -Value ("[" + (Get-Date -Format "o") + "] " + $msg) -Encoding UTF8 } catch {}',
     '}',
-    `Write-UpdateLog "Updater started (mode=${options.mode}, pid=$pidToWait)"`,
-    'for ($i = 0; $i -lt 240; $i++) {',
-    '  $main = Get-Process -Id $pidToWait -ErrorAction SilentlyContinue',
-    '  $others = @(Get-Process -Name $processName -ErrorAction SilentlyContinue)',
-    '  if (-not $main -and $others.Count -eq 0) { break }',
-    '  Start-Sleep -Milliseconds 250',
-    '}',
-    'if (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {',
-    '  Write-UpdateLog "ERROR: Previous PrismFlow process did not exit in time"',
-    '  throw "Previous PrismFlow process did not exit in time"',
-    '}',
-    'Start-Sleep -Milliseconds 500',
-  ];
-
-  if (options.mode === 'nsis') {
-    return [
-      ...common,
-      'try {',
-      '  Write-UpdateLog ("Launching NSIS installer: " + $artifact)',
-      '  $proc = Start-Process -FilePath $artifact -ArgumentList "/S --updated" -Wait -PassThru',
-      '  Write-UpdateLog ("NSIS installer exited with code " + $proc.ExitCode)',
-      '  if ($proc.ExitCode -eq 0 -and (Test-Path -LiteralPath $execPath)) {',
-      '    Start-Sleep -Milliseconds 500',
-      '    Write-UpdateLog ("Relaunching: " + $execPath)',
-      '    Start-Process -FilePath $execPath -WorkingDirectory $appDir',
-      '  }',
-      '} catch {',
-      '  Write-UpdateLog ("ERROR: " + $_.Exception.Message)',
-      '  throw',
-      '} finally {',
-      '  Start-Sleep -Seconds 2',
-      '  Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue',
-      '}',
-      '',
-    ].join('\r\n');
-  }
-
-  return [
-    ...common,
-    '$backupDir = Join-Path $workDir "backup"',
+    '$keepBackup = $false',
     'try {',
+    `  Write-UpdateLog "Updater started (mode=${options.mode}, pid=$pidToWait)"`,
+    '  [IO.File]::WriteAllText(($PSCommandPath + ".ready"), "ready")',
+    '  for ($i = 0; $i -lt 240; $i++) {',
+    '    $main = Get-Process -Id $pidToWait -ErrorAction SilentlyContinue',
+    '    $others = @(Get-Process -Name $processName -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $execPath })',
+    '    if (-not $main -and $others.Count -eq 0) { break }',
+    '    Start-Sleep -Milliseconds 250',
+    '  }',
+    '  if ($main -or $others.Count -ne 0) { throw "Previous PrismFlow process did not exit in time" }',
+    '  Start-Sleep -Milliseconds 500',
+  ];
+  const install = options.mode === 'nsis' ? [
+    '  Write-UpdateLog ("Launching NSIS installer: " + $artifact)',
+    '  $proc = Start-Process -FilePath $artifact -ArgumentList "/S --updated" -Wait -PassThru',
+    '  if ($proc.ExitCode -ne 0) { throw ("NSIS installer exited with code " + $proc.ExitCode) }',
+    '  Start-Sleep -Milliseconds 500',
+  ] : [
+    '  $backupDir = Join-Path $workDir "backup"',
     '  $extractDir = Join-Path $workDir "extracted"',
     '  Expand-Archive -LiteralPath $artifact -DestinationPath $extractDir -Force',
-    '  $sourceRoot = $extractDir',
     '  $exe = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter "PrismFlow.exe" -File | Select-Object -First 1',
-    '  if ($exe) { $sourceRoot = $exe.DirectoryName }',
-    '  New-Item -ItemType Directory -Path $backupDir -Force | Out-Null',
-    '  $entries = @(Get-ChildItem -LiteralPath $sourceRoot -Force)',
+    '  if (-not $exe) { throw "PrismFlow.exe is missing from the portable archive" }',
+    '  [IO.Directory]::CreateDirectory($backupDir) | Out-Null',
+    '  $entries = @(Get-ChildItem -LiteralPath $exe.DirectoryName -Force)',
     '  foreach ($entry in $entries) {',
     '    $existing = Join-Path $appDir $entry.Name',
     '    if (Test-Path -LiteralPath $existing) {',
@@ -117,21 +102,27 @@ export function buildWindowsUpdateScript(options: {
     '    }',
     '  } catch {',
     '    Write-UpdateLog ("Portable copy failed, rolling back: " + $_.Exception.Message)',
-    '    foreach ($saved in @(Get-ChildItem -LiteralPath $backupDir -Force -ErrorAction SilentlyContinue)) {',
-    '      Copy-Item -LiteralPath $saved.FullName -Destination $appDir -Recurse -Force -ErrorAction SilentlyContinue',
+    '    $keepBackup = $true',
+    '    foreach ($saved in @(Get-ChildItem -LiteralPath $backupDir -Force)) {',
+    '      Copy-Item -LiteralPath $saved.FullName -Destination $appDir -Recurse -Force',
     '    }',
+    '    $keepBackup = $false',
     '    throw',
     '  }',
-    '  if (Test-Path -LiteralPath $execPath) {',
-    '    Write-UpdateLog ("Relaunching portable: " + $execPath)',
-    '    Start-Process -FilePath $execPath -WorkingDirectory $appDir',
-    '  }',
+  ];
+  return [
+    ...common,
+    ...install,
+    '  if (-not (Test-Path -LiteralPath $execPath -PathType Leaf)) { throw "Updated executable is missing" }',
+    '  Write-UpdateLog ("Relaunching: " + $execPath)',
+    '  Start-Process -FilePath $execPath -WorkingDirectory $appDir',
     '} catch {',
     '  Write-UpdateLog ("ERROR: " + $_.Exception.Message)',
     '  throw',
     '} finally {',
     '  Start-Sleep -Seconds 2',
-    '  Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue',
+    '  if ($keepBackup) { Write-UpdateLog ("Rollback incomplete. Backup retained at " + $backupDir) }',
+    '  else { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue }',
     '}',
     '',
   ].join('\r\n');
@@ -176,7 +167,12 @@ export async function downloadAndInstallAppUpdate(options: {
   const workDir = await mkdtemp(join(tmpdir(), 'prismflow-update-'));
   let handedOff = false;
   try {
-    const artifactPath = join(workDir, asset.name);
+    const checksumAsset = release.assets.find(({ name }) => name === 'SHA256SUMS.txt');
+    if (!checksumAsset) {
+      throw new Error('Release is missing SHA256SUMS.txt for SHA-256 verification');
+    }
+    // Release metadata must never control the local destination path.
+    const artifactPath = join(workDir, mode === 'nsis' ? 'installer.exe' : 'update.zip');
     const headers = { 'User-Agent': `PrismFlow/${options.currentVersion}` };
     const downloadSignal = AbortSignal.any([
       AbortSignal.timeout(300_000),
@@ -210,13 +206,8 @@ export async function downloadAndInstallAppUpdate(options: {
         callback(null, chunk);
       },
     });
-    await mkdir(workDir, { recursive: true });
     await pipeline(Readable.from(response.body), meter, createWriteStream(artifactPath), { signal: downloadSignal });
 
-    const checksumAsset = release.assets.find(({ name }) => name === 'SHA256SUMS.txt');
-    if (!checksumAsset) {
-      throw new Error('Release is missing SHA256SUMS.txt for SHA-256 verification');
-    }
     emit({ stage: 'verifying', receivedBytes, totalBytes });
     const sumResponse = await fetcher(checksumAsset.downloadUrl, {
       headers,
@@ -245,10 +236,15 @@ export async function downloadAndInstallAppUpdate(options: {
       execPath: options.execPath,
       workDir,
     });
-    await writeFile(scriptPath, script, 'utf8');
+    await writeFile(scriptPath, '\uFEFF' + script, 'utf8');
 
     const shell = windowsShell();
-    await runPowerShell(buildWindowsUpdateLauncher(shell.executable, scriptPath, shell.cwd));
+    options.signal?.throwIfAborted();
+    try {
+      await runPowerShell(buildWindowsUpdateLauncher(shell.executable, scriptPath, shell.cwd));
+    } catch (error) {
+      throw new Error('PowerShell could not start the Windows updater', { cause: error });
+    }
     handedOff = true;
 
     emit({ stage: 'restarting', receivedBytes, totalBytes, message: release.latestVersion });

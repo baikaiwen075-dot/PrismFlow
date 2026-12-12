@@ -8,6 +8,20 @@ export const CURRENT_ROUTING_PRESET_VERSION = 1;
 export const DEFAULT_AD_RULE_SET_URL = 'https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs';
 const LEGACY_SPEED_TEST_URL = 'https://speed.cloudflare.com/__down?bytes=10485760';
 
+// Shared by traffic and DNS rules, independent of the remote China rule-set cache.
+export const CHINA_DIRECT_FALLBACK_DOMAINS = Object.freeze([
+  '.cn',
+  'douyin.com', 'douyincdn.com', 'douyinpic.com', 'douyinvod.com', 'douyinliving.com', 'douyinstatic.com',
+  'bytedance.com', 'byteimg.com', 'bytescm.com', 'bytegoofy.com', 'zijieapi.com', 'snssdk.com', 'pstatp.com', 'toutiao.com', 'amemv.com', 'ixigua.com',
+  'qq.com', 'weixin.qq.com', 'wechat.com', 'tenpay.com', 'qpic.cn', 'gtimg.cn',
+  'alipay.com', 'alipayobjects.com', 'taobao.com', 'tmall.com', 'alicdn.com', 'alibaba.com', 'aliyun.com',
+  'mi.com', 'miui.com', 'xiaomi.com', 'xiaomi.net', 'huawei.com', 'hicloud.com', 'oppo.com', 'heytapmobi.com', 'honor.com',
+  'baidu.com', 'bdstatic.com', 'bilibili.com', 'bilivideo.com', 'hdslb.com', 'zhihu.com', '163.com', '126.net',
+  'jd.com', '360buyimg.com', 'meituan.com', 'meituan.net', 'dianping.com', 'xiaohongshu.com', 'xhscdn.com',
+  'weibo.com', 'sinaimg.cn', 'pinduoduo.com', 'yangkeduo.com', 'amap.com', 'autonavi.com',
+  'didiglobal.com', 'udache.com', 'ctrip.com',
+]);
+
 export function defaultAdRuleSetUrls(source?: AppSettings['ruleSetSource']): string[] {
   return [resolveRuleSetSourceUrl(DEFAULT_AD_RULE_SET_URL, source)];
 }
@@ -233,6 +247,14 @@ function sanitizeAdRuleSetUrls(value: unknown): string[] | undefined {
   });
 }
 
+function normalizePerAppProxy(value: unknown): AppSettings['perAppProxy'] {
+  const { mode, packages } = isRecord(value) ? value : {};
+  const names = Array.isArray(packages)
+    ? packages.map((name) => typeof name === 'string' ? name.trim() : '').filter(Boolean)
+    : [];
+  return { mode: mode === 'include' || mode === 'exclude' ? mode : 'all', packages: [...new Set(names)] };
+}
+
 export function normalizePersistedState(raw: unknown): PersistedState {
   const initial = createInitialState();
   if (!isRecord(raw) || !Array.isArray(raw.nodes) || !Array.isArray(raw.groups) ||
@@ -276,7 +298,7 @@ export function normalizePersistedState(raw: unknown): PersistedState {
         speedTestUrl: initial.settings.speedTestUrl,
         ...(settings.speedTestConcurrency === 2 && { speedTestConcurrency: initial.settings.speedTestConcurrency }),
       }),
-      perAppProxy: { ...initial.settings.perAppProxy, ...(isRecord(settings.perAppProxy) ? settings.perAppProxy : {}) },
+      perAppProxy: normalizePerAppProxy(settings.perAppProxy),
       webdavSync: {
         ...initial.settings.webdavSync, ...webdavSync,
         ...(typeof password === 'string' ? { password } : {}),

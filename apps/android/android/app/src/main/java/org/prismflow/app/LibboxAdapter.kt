@@ -2,8 +2,10 @@ package org.prismflow.app
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import java.io.Closeable
 import java.io.File
@@ -11,6 +13,34 @@ import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+
+private fun NetworkCapabilities.physicalProfile(): PhysicalProfile? {
+    if (hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
+        !hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
+        !hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return null
+    val transport = when {
+        hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> PhysicalTransport.ETHERNET
+        hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> PhysicalTransport.WIFI
+        hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> PhysicalTransport.CELLULAR
+        else -> PhysicalTransport.OTHER
+    }
+    return PhysicalProfile(
+        hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED), transport,
+        !hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+    )
+}
+
+/** Snapshot only at startup. Inside NetworkCallback use the ordered arguments from Android. */
+@Suppress("DEPRECATION")
+internal fun ConnectivityManager.physicalNetworks(): PhysicalNetworks<Network> {
+    val result = PhysicalNetworks<Network> { it.networkHandle }
+    for (network in allNetworks) {
+        val profile = getNetworkCapabilities(network)?.physicalProfile() ?: continue
+        result.capabilities(network, profile)
+        result.linkProperties(network, getLinkProperties(network)?.interfaceName)
+    }
+    return result
+}
 
 /** SagerNet 1.11.15 gomobile ABI. Keep generated classes confined to this adapter. */
 internal object LibboxAdapter {
@@ -94,6 +124,7 @@ internal object LibboxAdapter {
     private class Platform(private val context: Context, private val vpn: ProxyVpnService?) : Closeable {
         private val connectivity = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
         private var monitor: ConnectivityManager.NetworkCallback? = null
+        private var networks = PhysicalNetworks<Network> { it.networkHandle }
 
         val binding = binding("PlatformInterface") { method, args ->
             when (method.lowercase()) {
@@ -122,50 +153,77 @@ internal object LibboxAdapter {
             }
         }
 
+        @Synchronized
         private fun startMonitor(listener: Any) {
             close()
-            fun update(network: Network?) {
-                val name = connectivity.getLinkProperties(network ?: return)?.interfaceName ?: return
-                val index = NetworkInterface.getByName(name)?.index ?: return
-                val capabilities = connectivity.getNetworkCapabilities(network) ?: return
-                listener.call("updateDefaultInterface", name, index,
-                    !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED), false)
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            fun publish() {
+                networks.publish(
+                    indexOf = { name -> runCatching { NetworkInterface.getByName(name)?.index }.getOrNull() },
+                    bind = { vpn?.updateUnderlyingNetwork(it) },
+                    notify = { link ->
+                        if (link == null) listener.call("updateDefaultInterface", "", -1, false, false)
+                        else listener.call("updateDefaultInterface", link.name, link.index, link.expensive, false)
+                    },
+                )
             }
             val callback = object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) { runCatching { update(network) } }
-                override fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) {
-                    runCatching { update(network) }
-                }
-                override fun onLost(network: Network) {
-                    if (connectivity.activeNetwork == null) {
-                        runCatching { listener.call("updateDefaultInterface", "", -1, false, false) }
+                private fun update(change: PhysicalNetworks<Network>.() -> Unit) {
+                    synchronized(this@Platform) {
+                        // A callback already queued at unregister must not touch a later listener.
+                        if (monitor !== this) return
+                        networks.change()
+                        runCatching { publish() }.onFailure {
+                            vpn?.emitLog("Could not update the physical network interface", "warn")
+                        }
                     }
                 }
+
+                override fun onAvailable(network: Network) = update { available(network) }
+
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
+                    update { capabilities(network, caps.physicalProfile()) }
+
+                override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) =
+                    update { linkProperties(network, properties.interfaceName) }
+
+                override fun onLost(network: Network) = update { lost(network) }
             }
-            connectivity.registerDefaultNetworkCallback(callback)
+            connectivity.registerNetworkCallback(request, callback)
             monitor = callback
-            runCatching { update(connectivity.activeNetwork) }
+            networks = connectivity.physicalNetworks()
+            publish()
         }
 
+        @Suppress("DEPRECATION")
         private fun interfaces(): Any = iterator("NetworkInterfaceIterator",
             connectivity.allNetworks.mapNotNull { network ->
                 val links = connectivity.getLinkProperties(network) ?: return@mapNotNull null
                 val name = links.interfaceName ?: return@mapNotNull null
-                val iface = NetworkInterface.getByName(name) ?: return@mapNotNull null
+                val iface = runCatching { NetworkInterface.getByName(name) }.getOrNull() ?: return@mapNotNull null
                 val caps = connectivity.getNetworkCapabilities(network) ?: return@mapNotNull null
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@mapNotNull null
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
+                    !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return@mapNotNull null
                 val kind = when {
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 0
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 1
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 2
                     else -> 3
                 }
+                // The physical interface can disappear between enumeration and querying its flags.
+                val mtu = runCatching { iface.mtu }.getOrNull() ?: return@mapNotNull null
+                val flags = runCatching {
+                    (if (iface.isUp) 65 else 0) or (if (iface.supportsMulticast()) 4096 else 0)
+                }.getOrNull() ?: return@mapNotNull null
                 type("NetworkInterface").getConstructor().newInstance().apply {
                     call("setName", name)
                     call("setIndex", iface.index)
-                    call("setMTU", iface.mtu)
+                    call("setMTU", mtu)
                     // Linux interface flags consumed by libbox's linkFlags.
-                    call("setFlags", (if (iface.isUp) 65 else 0) or (if (iface.supportsMulticast()) 4096 else 0))
+                    call("setFlags", flags)
                     call("setType", kind)
                     call("setMetered", !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
                     call("setAddresses", iterator("StringIterator", links.linkAddresses.map { it.toString() }))
@@ -173,9 +231,12 @@ internal object LibboxAdapter {
                 }
             })
 
+        @Synchronized
         override fun close() {
-            monitor?.let { connectivity.unregisterNetworkCallback(it) }
+            val previous = monitor
             monitor = null
+            networks.clear()
+            if (previous != null) runCatching { connectivity.unregisterNetworkCallback(previous) }
         }
     }
 }

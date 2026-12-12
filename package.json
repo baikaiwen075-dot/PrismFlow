@@ -1,6 +1,6 @@
 {
   "name": "prismflow",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "private": true,
   "description": "Cross-platform (Windows + Android) open-source multi-protocol proxy client powered by sing-box.",
   "license": "GPL-3.0-or-later",

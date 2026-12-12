@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { CHINA_DIRECT_FALLBACK_DOMAINS } from '../index.js';
 import { createDefaultScenarioRules, createDefaultSettings, createInitialState, normalizePersistedState } from '../defaults.js';
 import {
   buildOutboundFromNode, buildProbeBatchConfig, buildSingBoxConfig, SingBoxAdapter,
@@ -14,10 +15,10 @@ const base = {
   groupId: 'manual', createdAt: 1, updatedAt: 1,
 };
 const uuid = '00000000-0000-4000-8000-000000000001';
-const proxy: ProxyNode = { ...base, protocol: 'vless', uuid };
+const proxy: Extract<ProxyNode, { protocol: 'vless' }> = { ...base, protocol: 'vless', uuid };
 const hysteria2: ProxyNode = { ...base, protocol: 'hysteria2', password: 'mock-hy2' };
 const tuic: ProxyNode = { ...base, protocol: 'tuic', uuid, password: 'mock-tuic' };
-const wireguard: ProxyNode = {
+const wireguard: Extract<ProxyNode, { protocol: 'wireguard' }> = {
   ...base, protocol: 'wireguard', server: '192.0.2.7', port: 51820,
   privateKey: 'test-private', peerPublicKey: 'test-public', preSharedKey: 'test-preshared',
   localAddress: ['10.0.0.2/32', '2001:db8::2/128'], mtu: 1420, reserved: [0, 1, 2],
@@ -63,6 +64,47 @@ function multiNodeOptions(): SingBoxConfigOptions {
   });
 }
 
+const fallbackRoute = { domain_suffix: CHINA_DIRECT_FALLBACK_DOMAINS, action: 'route', outbound: 'direct' };
+const fallbackDns = { domain_suffix: CHINA_DIRECT_FALLBACK_DOMAINS, action: 'route', server: 'dns-direct' };
+
+describe.each(['1.11', 'modern'] as const)('built-in China routing (%s)', (schema) => {
+  it('keeps custom, LAN, ad and scenario routes first, with no China rule-set required', () => {
+    const config = buildSingBoxConfig(configOptions({
+      bypassChina: true, chinaRuleSetUrls: [], blockAds: true, fakeIpEnabled: true,
+    }, {
+      schema, platform: schema === '1.11' ? 'android' : 'windows',
+      rules: [rule('custom', { values: ['custom.example.cn'], action: 'proxy' })],
+      scenarios: [scenario('ai', { presetKey: 'ai', extraDomainSuffixes: ['ai.example.cn'] })],
+    }));
+    const route = config.route as { rules: object[]; rule_set: Array<{ tag: string }> };
+    expect(CHINA_DIRECT_FALLBACK_DOMAINS).toEqual(expect.arrayContaining([
+      '.cn', 'douyin.com', 'douyinvod.com', 'weixin.qq.com', 'alipay.com', 'miui.com', 'huawei.com', 'bilibili.com',
+    ]));
+    expect(route.rules.slice(-6)).toEqual([
+      { domain: ['custom.example.cn'], action: 'route', outbound: 'proxy' },
+      expect.objectContaining({ domain: ['localhost'], outbound: 'direct' }),
+      { ip_is_private: true, action: 'route', outbound: 'direct' },
+      { rule_set: [route.rule_set[0].tag], ...(schema === 'modern' ? { action: 'reject' } : { action: 'route', outbound: 'block' }) },
+      { domain_suffix: ['ai.example.cn'], action: 'route', outbound: 'proxy' },
+      fallbackRoute,
+    ]);
+    const dns = config.dns as { rules: object[] };
+    expect(dns.rules.slice(-3)).toEqual([
+      { domain_suffix: ['ai.example.cn'], action: 'route', server: 'dns-remote' },
+      fallbackDns,
+      { query_type: ['A', 'AAAA'], action: 'route', server: 'dns-fakeip' },
+    ]);
+  });
+
+  it.each([
+    ['rule', false], ['global', true], ['direct', true],
+  ] as const)('omits both fallback rules in %s mode with bypassChina=%s', (routingMode, bypassChina) => {
+    const config = buildSingBoxConfig(configOptions({ routingMode, bypassChina }, { schema }));
+    expect(config.route).not.toHaveProperty('rules', expect.arrayContaining([fallbackRoute]));
+    expect(config.dns).not.toHaveProperty('rules', expect.arrayContaining([fallbackDns]));
+  });
+});
+
 describe('split DNS', () => {
   it('routes the China geosite to direct DNS after AI domains and keeps the remote DoH default', () => {
     const options = multiNodeOptions();
@@ -83,6 +125,7 @@ describe('split DNS', () => {
           domain_suffix: options.scenarios!.find(({ presetKey }) => presetKey === 'ai')!.extraDomainSuffixes,
           action: 'route', server: 'dns-remote',
         },
+        fallbackDns,
         { rule_set: [geosite.tag], action: 'route', server: 'dns-direct' },
       ],
     });
@@ -105,10 +148,12 @@ describe('split DNS', () => {
       { port: 53, action: 'hijack-dns' },
       { protocol: 'stun', action: 'reject' },
       { network: 'udp', port: [3478, 5349, 19302], action: 'reject' },
+      fallbackRoute,
       { rule_set: [geosite], action: 'route', outbound: 'direct' },
       { rule_set: [geoip], action: 'route', outbound: 'direct' },
     ]);
     expect(config.dns).toHaveProperty('rules', [
+      fallbackDns,
       { rule_set: [geosite], action: 'route', server: 'dns-direct' },
       { query_type: ['A', 'AAAA'], action: 'route', server: 'dns-fakeip' },
     ]);
@@ -405,6 +450,7 @@ describe('buildSingBoxConfig', () => {
         { domain: ['domain.example'], action: 'route', outbound: 'direct' },
         { process_name: ['example.exe'], action: 'route', outbound: 'direct' },
         { rule_set: [ads], action: 'route', outbound: 'block' },
+        fallbackRoute,
         { rule_set: [china, geoip], action: 'route', outbound: 'direct' },
       ],
       rule_set: [
@@ -790,6 +836,7 @@ describe('scenario routing', () => {
       { domain_suffix: ['early.example'], action: 'route', outbound: 'node-1' },
       { rule_set: [sharedTag], action: 'route', outbound: 'direct' },
       { domain_suffix: ['later.example'], action: 'route', outbound: 'direct' },
+      fallbackRoute,
       { rule_set: [chinaTag, sharedTag], action: 'route', outbound: 'direct' },
     ]);
     expect(config.experimental).toHaveProperty('cache_file', { enabled: true, path: 'runtime/cache.db' });

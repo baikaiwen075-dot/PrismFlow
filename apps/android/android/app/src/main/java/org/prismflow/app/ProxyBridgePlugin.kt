@@ -226,7 +226,12 @@ class ProxyBridgePlugin : Plugin() {
             }
             qrScanPending = true
             if (mode == "camera" && getPermissionState("camera") != PermissionState.GRANTED) {
-                requestPermissionForAlias("camera", call, "cameraPermissionCallback")
+                try {
+                    requestPermissionForAlias("camera", call, "cameraPermissionCallback")
+                } catch (_: Exception) {
+                    qrScanPending = false
+                    call.reject("Could not request camera permission")
+                }
             } else {
                 launchQrScan(call, mode)
             }
@@ -284,14 +289,24 @@ class ProxyBridgePlugin : Plugin() {
                 call.reject("VPN consent is already pending")
                 return@runOnUiThread
             }
-            val consent = VpnService.prepare(context)
+            val consent = try {
+                VpnService.prepare(context)
+            } catch (_: Exception) {
+                call.reject("Could not prepare VPN consent")
+                return@runOnUiThread
+            }
             if (consent == null) start(call) else {
                 if (qrScanPending || backupSavePending) {
                     call.reject("Another Android activity result is pending")
                     return@runOnUiThread
                 }
                 consentPending = true
-                startActivityForResult(call, consent, "vpnConsent")
+                try {
+                    startActivityForResult(call, consent, "vpnConsent")
+                } catch (_: Exception) {
+                    consentPending = false
+                    call.reject("Could not open VPN consent")
+                }
             }
         }
     }

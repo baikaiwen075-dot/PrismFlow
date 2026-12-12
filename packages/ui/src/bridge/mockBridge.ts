@@ -258,6 +258,9 @@ export function createBrowserMockBridge(): PrismBridge {
     },
     async getInstalledApps() {
       return [
+        { label: '抖音', packageName: 'com.ss.android.ugc.aweme' },
+        { label: '微信', packageName: 'com.tencent.mm' },
+        { label: 'Chrome', packageName: 'com.android.chrome' },
         { label: 'Demo Browser', packageName: 'com.example.browser' },
         { label: 'Demo Mail', packageName: 'com.example.mail' },
         { label: 'Demo Maps', packageName: 'com.example.maps' },

@@ -28,6 +28,7 @@ subscriptions/
 config.local.json
 config.yaml
 !config.example.yaml
+cache.db
 
 # Downloaded proxy core binaries (fetched at runtime or in CI)
 bin/

@@ -231,7 +231,7 @@ class ProxyVpnService : VpnService() {
     internal fun openTun(options: Any): Int {
         val builder = Builder().setSession(getString(R.string.app_name)).setMtu(options.call("getMTU") as Int)
         fun prefixes(name: String, apply: (String, Int) -> Unit) {
-            val iterator = checkNotNull(options.call(name))
+            val iterator = options.call(name) ?: return
             while (iterator.call("hasNext") == true) {
                 val prefix = checkNotNull(iterator.call("next"))
                 apply(prefix.call("address") as String, prefix.call("prefix") as Int)

@@ -1,9 +1,13 @@
 import type { SingBoxConfigOptions } from '../types.js';
 import { CHINA_DIRECT_FALLBACK_DOMAINS } from '../defaults.js';
 
-const FAKE_IP_RANGES = { inet4_range: '198.18.0.0/15', inet6_range: '2001:2::/48' };
+const FAKE_IP_V4_RANGE = { inet4_range: '198.18.0.0/15' } as const;
+const FAKE_IP_DUAL_RANGES = { inet4_range: '198.18.0.0/15', inet6_range: '2001:2::/48' } as const;
 export const LAN_DOMAINS = { domain: ['localhost'], domain_suffix: ['.localhost', '.local', '.lan', '.home.arpa'] };
-export const DIRECT_DNS_RESOLVER = { server: 'dns-direct', strategy: 'prefer_ipv4' } as const;
+export function directDnsResolver(ipv6Enabled = false) {
+  return { server: 'dns-direct', strategy: ipv6Enabled ? 'prefer_ipv4' : 'ipv4_only' } as const;
+}
+export const DIRECT_DNS_RESOLVER = directDnsResolver(false);
 
 function parseServerAddress(address: string): URL {
   if (address.includes('://')) return new URL(address);
@@ -63,6 +67,9 @@ export function buildDnsConfig(
 ): Record<string, unknown> {
   const modern = schema === 'modern';
   const directMode = settings.routingMode === 'direct';
+  const ipv6Enabled = settings.ipv6Enabled === true;
+  const strategy = ipv6Enabled ? 'prefer_ipv4' : 'ipv4_only';
+  const fakeIpRanges = ipv6Enabled ? FAKE_IP_DUAL_RANGES : FAKE_IP_V4_RANGE;
   const servers = [
     dnsServer(settings.dnsRemote, 'dns-remote', 'dns-direct', modern, !directMode, node.protocol === 'http'),
     dnsServer(settings.dnsDirect, 'dns-direct', 'dns-local', modern, false),
@@ -75,6 +82,14 @@ export function buildDnsConfig(
     rules.push({ domain: [node.server], action: 'route', server: 'dns-direct' });
   }
   if (settings.bypassLan) rules.push({ ...LAN_DOMAINS, action: 'route', server: 'dns-local' });
+  if (!ipv6Enabled) {
+    if (modern) {
+      rules.push({ query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' });
+    } else {
+      servers.push({ address: 'rcode://success', tag: 'dns-no-aaaa' });
+      rules.push({ query_type: ['AAAA'], action: 'route', server: 'dns-no-aaaa' });
+    }
+  }
   if (settings.routingMode === 'rule' && settings.bypassChina) {
     if (aiDomains.length) rules.push({ domain_suffix: aiDomains, action: 'route', server: 'dns-remote' });
     rules.push({ domain_suffix: CHINA_DIRECT_FALLBACK_DOMAINS, action: 'route', server: 'dns-direct' });
@@ -82,17 +97,17 @@ export function buildDnsConfig(
   }
   if (settings.fakeIpEnabled) {
     servers.push(modern
-      ? { type: 'fakeip', tag: 'dns-fakeip', ...FAKE_IP_RANGES }
+      ? { type: 'fakeip', tag: 'dns-fakeip', ...fakeIpRanges }
       : { address: 'fakeip', tag: 'dns-fakeip' });
-    rules.push({ query_type: ['A', 'AAAA'], action: 'route', server: 'dns-fakeip' });
+    rules.push({ query_type: ipv6Enabled ? ['A', 'AAAA'] : ['A'], action: 'route', server: 'dns-fakeip' });
   }
   return {
     servers,
     rules,
     final: directMode ? 'dns-direct' : 'dns-remote',
     independent_cache: true,
-    strategy: DIRECT_DNS_RESOLVER.strategy,
+    strategy,
     reverse_mapping: true,
-    ...(!modern && settings.fakeIpEnabled ? { fakeip: { enabled: true, ...FAKE_IP_RANGES } } : {}),
+    ...(!modern && settings.fakeIpEnabled ? { fakeip: { enabled: true, ...fakeIpRanges } } : {}),
   };
 }

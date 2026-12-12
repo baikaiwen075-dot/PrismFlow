@@ -74,6 +74,7 @@ export function createDefaultSettings(): AppSettings {
     tunStack: 'mixed',
     tunMtu: 9000,
     androidTunMtu: 1500,
+    ipv6Enabled: false,
     hysteria2DefaultUpMbps: 100,
     hysteria2DefaultDownMbps: 100,
     dnsRemote: 'https://1.1.1.1/dns-query',
@@ -292,6 +293,7 @@ export function normalizePersistedState(raw: unknown): PersistedState {
       customDelayTestUrls: normalizeProbeUrls(settings.customDelayTestUrls),
       customSpeedTestUrls: normalizeProbeUrls(settings.customSpeedTestUrls),
       androidTunMtu: readIntegerInRange(settings.androidTunMtu, 576, 65535) ?? initial.settings.androidTunMtu,
+      ipv6Enabled: typeof settings.ipv6Enabled === 'boolean' ? settings.ipv6Enabled : false,
       hysteria2DefaultUpMbps: readIntegerInRange(settings.hysteria2DefaultUpMbps, 0) ?? initial.settings.hysteria2DefaultUpMbps,
       hysteria2DefaultDownMbps: readIntegerInRange(settings.hysteria2DefaultDownMbps, 0) ?? initial.settings.hysteria2DefaultDownMbps,
       ...(legacySpeedTestUrl && {

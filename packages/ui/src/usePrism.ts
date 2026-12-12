@@ -13,7 +13,7 @@ export class UiError extends Error {
 const coreSettingKeys = [
   'mixedPort', 'clashApiPort', 'allowLan', 'routingMode', 'bypassLan', 'bypassChina', 'blockAds',
   'blockWebRtcStun', 'ruleSetSource', 'ruleSetUpdateInterval', 'ruleSetMirrorPrefix', 'ruleSetUrlTestInterval',
-  'chinaRuleSetUrls', 'adRuleSetUrls', 'systemProxyMode', 'tunEnabled', 'tunStack', 'tunMtu', 'androidTunMtu',
+  'chinaRuleSetUrls', 'adRuleSetUrls', 'systemProxyMode', 'tunEnabled', 'tunStack', 'tunMtu', 'androidTunMtu', 'ipv6Enabled',
   'hysteria2DefaultUpMbps', 'hysteria2DefaultDownMbps', 'dnsRemote', 'dnsDirect', 'fakeIpEnabled', 'perAppProxy',
 ] as const satisfies readonly (keyof AppSettings)[]
 

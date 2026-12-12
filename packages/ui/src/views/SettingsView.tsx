@@ -116,7 +116,9 @@ export function SettingsView() {
             {numeric('mixedPort', settings.mixedPort, 65535)}
             {numeric('clashApiPort', settings.clashApiPort, 65535)}
             <Switch label={t('allowLan')} checked={settings.allowLan} onChange={(value) => set('allowLan', value)} />
+            <Switch label={t('ipv6Enabled')} checked={settings.ipv6Enabled === true} onChange={(value) => set('ipv6Enabled', value)} />
           </div>
+          <p className="muted settings-note">{t('ipv6Hint')}</p>
         </Panel>
         <Panel title={t('protocolSpeed')}>
           <div className="form-grid">

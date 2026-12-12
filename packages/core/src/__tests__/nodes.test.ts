@@ -144,6 +144,16 @@ describe('UDP-only node metrics', () => {
 });
 
 describe('core defaults', () => {
+  it('defaults ipv6Enabled to false and preserves explicit boolean values', () => {
+    expect(createInitialState().settings.ipv6Enabled).toBe(false);
+    const load = (ipv6Enabled: unknown) =>
+      normalizePersistedState({ ...createInitialState(), settings: { ipv6Enabled } }).settings.ipv6Enabled;
+    expect(load(undefined)).toBe(false);
+    expect(load('true')).toBe(false);
+    expect(load(true)).toBe(true);
+    expect(load(false)).toBe(false);
+  });
+
   it('normalizes damaged or duplicate per-app selections without dropping a valid mode', () => {
     const load = (perAppProxy: unknown) =>
       normalizePersistedState({ ...createInitialState(), settings: { perAppProxy } }).settings.perAppProxy;

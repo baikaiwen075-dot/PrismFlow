@@ -92,7 +92,7 @@ describe.each(['1.11', 'modern'] as const)('built-in China routing (%s)', (schem
     expect(dns.rules.slice(-3)).toEqual([
       { domain_suffix: ['ai.example.cn'], action: 'route', server: 'dns-remote' },
       fallbackDns,
-      { query_type: ['A', 'AAAA'], action: 'route', server: 'dns-fakeip' },
+      { query_type: ['A'], action: 'route', server: 'dns-fakeip' },
     ]);
   });
 
@@ -114,13 +114,14 @@ describe('split DNS', () => {
     const geoip = route.rule_set.find(({ url }) => url.endsWith('/geo/geoip/cn.srs'))!;
     expect(config.dns).toMatchObject({
       independent_cache: true,
-      strategy: 'prefer_ipv4',
+      strategy: 'ipv4_only',
       final: 'dns-remote',
       servers: expect.arrayContaining([expect.objectContaining({
         tag: 'dns-remote', type: 'https', detour: 'proxy',
       })]),
       rules: [
         { domain: ['localhost'], domain_suffix: ['.localhost', '.local', '.lan', '.home.arpa'], action: 'route', server: 'dns-local' },
+        { query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' },
         {
           domain_suffix: options.scenarios!.find(({ presetKey }) => presetKey === 'ai')!.extraDomainSuffixes,
           action: 'route', server: 'dns-remote',
@@ -153,9 +154,10 @@ describe('split DNS', () => {
       { rule_set: [geoip], action: 'route', outbound: 'direct' },
     ]);
     expect(config.dns).toHaveProperty('rules', [
+      { query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' },
       fallbackDns,
       { rule_set: [geosite], action: 'route', server: 'dns-direct' },
-      { query_type: ['A', 'AAAA'], action: 'route', server: 'dns-fakeip' },
+      { query_type: ['A'], action: 'route', server: 'dns-fakeip' },
     ]);
   });
 });
@@ -388,6 +390,7 @@ describe('buildSingBoxConfig', () => {
           { tag: 'dns-remote', address: 'https://dns.example.com/dns-query', detour: 'proxy', address_resolver: 'dns-direct' },
           { tag: 'dns-direct', address: 'tcp://192.0.2.53', detour: 'direct' },
           { tag: 'dns-local', address: 'local', detour: 'direct' },
+          { tag: 'dns-no-aaaa', address: 'rcode://success' },
         ],
       },
       inbounds: [{ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 10808 }],
@@ -488,14 +491,14 @@ describe('buildSingBoxConfig', () => {
     expect(config.route).toHaveProperty('rules', [{ action: 'sniff' }, { port: 53, action: 'hijack-dns' }]);
   });
 
-  it('enables TUN, LAN binding and fake IP with an independent Clash API binding', () => {
+  it('enables TUN, LAN binding and fake IP with IPv4-only defaults and an independent Clash API binding', () => {
     const config = buildSingBoxConfig(configOptions({
       allowLan: true, tunEnabled: true, tunStack: 'gvisor', tunMtu: 1400, fakeIpEnabled: true,
     }, { platform: 'windows' }));
     expect(config.inbounds).toEqual([
       { type: 'mixed', tag: 'mixed-in', listen: '0.0.0.0', listen_port: 10808 },
       {
-        type: 'tun', tag: 'tun-in', address: ['172.19.0.1/30', 'fdfe:dcba:9876::1/126'],
+        type: 'tun', tag: 'tun-in', address: ['172.19.0.1/30'],
         stack: 'gvisor', mtu: 1400, auto_route: true, strict_route: true,
       },
     ]);
@@ -503,8 +506,35 @@ describe('buildSingBoxConfig', () => {
     expect(config.route).toHaveProperty('rules.0', { action: 'sniff' });
     expect(config.route).toHaveProperty('rules.1', { protocol: 'dns', action: 'route', outbound: 'dns-out' });
     expect(config.experimental).toHaveProperty('clash_api.external_controller', '127.0.0.1:19090');
-    expect(config.dns).toHaveProperty('fakeip.enabled', true);
-    expect(config.dns).toHaveProperty('rules.2', { query_type: ['A', 'AAAA'], action: 'route', server: 'dns-fakeip' });
+    expect(config.dns).toMatchObject({
+      strategy: 'ipv4_only',
+      fakeip: { enabled: true, inet4_range: '198.18.0.0/15' },
+    });
+    expect(config.dns).not.toHaveProperty('fakeip.inet6_range');
+    expect(config.dns).toHaveProperty('rules.2', { query_type: ['AAAA'], action: 'route', server: 'dns-no-aaaa' });
+    expect(config.dns).toHaveProperty('rules.3', { query_type: ['A'], action: 'route', server: 'dns-fakeip' });
+  });
+
+  it.each(['1.11', 'modern'] as const)('adds IPv6 TUN and prefers IPv4 DNS only when ipv6Enabled is true (%s)', (schema) => {
+    const config = buildSingBoxConfig(configOptions({
+      tunEnabled: true, fakeIpEnabled: true, ipv6Enabled: true,
+    }, { platform: schema === '1.11' ? 'android' : 'windows', schema }));
+    expect(config.inbounds).toHaveProperty('1.address', ['172.19.0.1/30', 'fdfe:dcba:9876::1/126']);
+    expect(config.dns).toHaveProperty('strategy', 'prefer_ipv4');
+    expect(config.dns).not.toHaveProperty('rules', expect.arrayContaining([
+      expect.objectContaining({ query_type: ['AAAA'] }),
+    ]));
+    expect(config.dns).toHaveProperty('rules', expect.arrayContaining([
+      { query_type: ['A', 'AAAA'], action: 'route', server: 'dns-fakeip' },
+    ]));
+    if (schema === 'modern') {
+      expect(config.route).toHaveProperty('default_domain_resolver', { server: 'dns-direct', strategy: 'prefer_ipv4' });
+      expect(config.dns).toHaveProperty('servers', expect.arrayContaining([
+        { type: 'fakeip', tag: 'dns-fakeip', inet4_range: '198.18.0.0/15', inet6_range: '2001:2::/48' },
+      ]));
+    } else {
+      expect(config.dns).toHaveProperty('fakeip', { enabled: true, inet4_range: '198.18.0.0/15', inet6_range: '2001:2::/48' });
+    }
   });
 
   it('uses Android package selectors in TUN and app rules', () => {
@@ -533,7 +563,7 @@ describe('buildSingBoxConfig', () => {
 
   it('uses a WireGuard endpoint, typed DNS and rule actions in modern mode', () => {
     const config = buildSingBoxConfig(configOptions({
-      fakeIpEnabled: true, dnsDirect: '[2001:db8::53]:53', dnsRemote: 'https://dns.example.com:8443/resolve?tenant=test',
+      fakeIpEnabled: true, ipv6Enabled: true, dnsDirect: '[2001:db8::53]:53', dnsRemote: 'https://dns.example.com:8443/resolve?tenant=test',
     }, { node: wireguard, schema: 'modern', rules: [rule('blocked', { action: 'block' })] }));
     expect(config).toMatchObject({
       outbounds: [{ type: 'direct', tag: 'direct' }],

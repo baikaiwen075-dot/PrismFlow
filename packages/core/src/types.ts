@@ -177,6 +177,7 @@ export interface AppSettings {
   tunStack: TunStack;
   tunMtu: number;
   androidTunMtu?: number;
+  ipv6Enabled?: boolean;
   hysteria2DefaultUpMbps?: number;
   hysteria2DefaultDownMbps?: number;
   dnsRemote: string;

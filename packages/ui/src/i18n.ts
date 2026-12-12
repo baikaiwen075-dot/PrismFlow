@@ -135,6 +135,8 @@ const messages = {
   resume: ['继续', 'Resume'], clear: ['清空', 'Clear'], emptyLogs: ['暂无匹配日志', 'No matching logs'],
   paused: ['已暂停显示', 'Display paused'], network: ['网络与端口', 'Network & ports'], mixedPort: ['混合端口', 'Mixed port'],
   clashApiPort: ['Clash API 端口', 'Clash API port'], allowLan: ['允许局域网访问', 'Allow LAN access'],
+  ipv6Enabled: ['启用 IPv6', 'Enable IPv6'],
+  ipv6Hint: ['默认仅使用 IPv4，避免校园网等纯 IPv4 环境开 TUN 时国内网站连接重置；开启后仍优先使用 IPv4。', 'IPv4-only by default to prevent TUN resets on IPv4-only networks; prefers IPv4 when enabled.'],
   dns: ['DNS', 'DNS'], dnsRemote: ['远程 DNS', 'Remote DNS'], dnsDirect: ['直连 DNS', 'Direct DNS'],
   fakeIpEnabled: ['启用 FakeIP', 'Enable FakeIP'], tests: ['节点测试', 'Node tests'], delayTestUrl: ['延迟测试地址', 'Delay test URL'],
   delayTestTimeoutMs: ['延迟超时 (ms)', 'Delay timeout (ms)'], delayTestConcurrency: ['延迟并发数', 'Delay concurrency'],

@@ -11,8 +11,8 @@ android {
         applicationId = "org.prismflow.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.1.8"
+        versionCode = 10
+        versionName = "0.1.9"
     }
 
     val keystore = System.getenv("ANDROID_KEYSTORE_PATH")

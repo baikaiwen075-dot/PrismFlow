@@ -4,7 +4,7 @@ import type {
 } from '../types.js';
 import { CHINA_DIRECT_FALLBACK_DOMAINS } from '../defaults.js';
 import { applyRuleSetMirror, geoRuleSetKey, isValidRuleSetUrl, resolveRuleSetSourceUrl } from '../utils/semver.js';
-import { buildDnsConfig, DIRECT_DNS_RESOLVER, LAN_DOMAINS } from './dns.js';
+import { buildDnsConfig, directDnsResolver, LAN_DOMAINS } from './dns.js';
 import { buildOutboundFromNode, buildWireGuardEndpoint, isUsableSecondaryNode } from './outbound.js';
 
 export { buildOutboundFromNode } from './outbound.js';
@@ -242,7 +242,7 @@ function buildRouting(
     final: settings.routingMode === 'direct' ? 'direct' : 'proxy',
     ...(ruleSets.size ? { rule_set: [...ruleSets.values()] } : {}),
     ...(settings.tunEnabled && platform !== 'android' ? { auto_detect_interface: true } : {}),
-    ...(modern ? { default_domain_resolver: DIRECT_DNS_RESOLVER } : {}),
+    ...(modern ? { default_domain_resolver: directDnsResolver(settings.ipv6Enabled === true) } : {}),
   };
   return { route, chinaDnsTags, aiDomains: [...aiDomains] };
 }
@@ -254,10 +254,11 @@ export function buildSingBoxConfig(options: SingBoxConfigOptions): Record<string
   const inbounds = [mixedInbound('mixed-in', settings.mixedPort, settings.allowLan ? '0.0.0.0' : LOOPBACK)];
   if (settings.tunEnabled) {
     const { mode, packages } = settings.perAppProxy;
+    const ipv6Enabled = settings.ipv6Enabled === true;
     inbounds.push({
       type: 'tun',
       tag: TUN_TAG,
-      address: ['172.19.0.1/30', 'fdfe:dcba:9876::1/126'],
+      address: ipv6Enabled ? ['172.19.0.1/30', 'fdfe:dcba:9876::1/126'] : ['172.19.0.1/30'],
       mtu: platform === 'android' ? settings.androidTunMtu ?? 1500 : settings.tunMtu,
       stack: settings.tunStack,
       auto_route: true,

@@ -197,6 +197,7 @@ export function exportBackup(state: PersistedState, sanitized: boolean) {
     blockWebRtcStun: settings.blockWebRtcStun, ruleSetSource: settings.ruleSetSource, ruleSetUpdateInterval: settings.ruleSetUpdateInterval,
     tunEnabled: settings.tunEnabled, tunStack: settings.tunStack, tunMtu: settings.tunMtu, systemProxyMode: settings.systemProxyMode,
     androidTunMtu: settings.androidTunMtu ?? clean.settings.androidTunMtu,
+    ipv6Enabled: settings.ipv6Enabled ?? false,
     hysteria2DefaultUpMbps: settings.hysteria2DefaultUpMbps ?? clean.settings.hysteria2DefaultUpMbps,
     hysteria2DefaultDownMbps: settings.hysteria2DefaultDownMbps ?? clean.settings.hysteria2DefaultDownMbps,
     delayTestTimeoutMs: settings.delayTestTimeoutMs, delayTestConcurrency: settings.delayTestConcurrency,

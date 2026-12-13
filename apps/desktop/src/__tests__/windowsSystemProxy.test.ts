@@ -11,7 +11,7 @@ import { temporaryDirectory } from './fixtures';
 describe('WindowsSystemProxy', () => {
   it('bypasses strict loopback forms and precisely the private IPv4 ranges by default', async () => {
     const expected = [
-      '<local>', 'localhost', '127.0.0.1', '127.*', '::1', '[::1]', '10.*',
+      '<local>', 'localhost', '127.0.0.1', '127.*', '[::1]', '10.*',
       '172.16.*', '172.17.*', '172.18.*', '172.19.*', '172.20.*', '172.21.*', '172.22.*', '172.23.*',
       '172.24.*', '172.25.*', '172.26.*', '172.27.*', '172.28.*', '172.29.*', '172.30.*', '172.31.*', '192.168.*',
     ];
@@ -27,6 +27,31 @@ describe('WindowsSystemProxy', () => {
     expect(execute.mock.calls[2][0]).toContain(`[PrismWinInet]::Apply(1, ${Array(3).fill(psString('')).join(', ')})`);
     await proxy.set('set', '::1', 1234, ['example.com', 'example.com']);
     expect(execute.mock.calls[3][0]).toContain(`[PrismWinInet]::Apply(3, ${psString('[::1]:1234')}, ${psString('example.com')}`);
+  });
+
+  it('brackets bare IPv6 bypasses before deduplication and preserves URLs and ports', () => {
+    expect(formatBypass([
+      ' <local> ; ::1 ;127.*', '[::1]', 'host:8080', 'http://example.com:8080',
+      'fe80::1', 'fc00::*', '[::1]:8080', '2001:db8:0:0:0:0:0:1',
+    ])).toBe('<local>;[::1];127.*;host:8080;http://example.com:8080;[fe80::1];[fc00::*];[::1]:8080;[2001:db8:0:0:0:0:0:1]');
+  });
+
+  it.each(['flat', 'connection'])('brackets IPv6 only for WinINet when restoring a %s backup', async (kind) => {
+    const dir = await temporaryDirectory();
+    const flat = '<local>;::1;127.*;';
+    const backup = {
+      ProxyEnable: 1, AutoDetect: false, ProxyOverride: flat,
+      Connection: kind === 'connection'
+        ? { Flags: 3, ProxyServer: null, ProxyOverride: 'localhost;::1;fe80::1', AutoConfigURL: null }
+        : undefined,
+    };
+    await writeFile(join(dir, 'system-proxy-recovery.json'), JSON.stringify(backup));
+    const execute = vi.fn(async (_script: string) => '');
+    await new WindowsSystemProxy(dir, execute).restore();
+    const script = execute.mock.calls[0][0];
+    const bypass = kind === 'connection' ? 'localhost;[::1];[fe80::1]' : '<local>;[::1];127.*;';
+    expect(script).toContain(`[PrismWinInet]::Apply(3, ${psString('')}, ${psString(bypass)}, ${psString('')})`);
+    expect(script).toContain(`$key.SetValue('ProxyOverride', [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(flat).toString('base64')}')), 'String')`);
   });
 
   it.runIf(process.platform === 'win32')('compiles the native API and parses scripts without reading or changing any settings', async () => {

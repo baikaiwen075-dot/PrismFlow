@@ -58,6 +58,10 @@ public static class PrismWinInet {
     });
   }
 
+  static IntPtr AllocString(string value) {
+    return string.IsNullOrEmpty(value) ? IntPtr.Zero : Marshal.StringToHGlobalUni(value);
+  }
+
   static Connection Transfer(int flagsOption, Connection write) {
     var options = new INTERNET_PER_CONN_OPTION[4];
     options[0].dwOption = flagsOption;
@@ -73,15 +77,21 @@ public static class PrismWinInet {
       };
       if (write != null) {
         options[0].Value.dwValue = write.Flags;
-        options[1].Value.pszValue = Marshal.StringToHGlobalUni(write.ProxyServer);
-        options[2].Value.pszValue = Marshal.StringToHGlobalUni(write.ProxyOverride);
-        options[3].Value.pszValue = Marshal.StringToHGlobalUni(write.AutoConfigURL);
-        if (!InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_PER_CONNECTION_OPTION, ref list, size))
-          throw new Win32Exception(Marshal.GetLastWin32Error());
-        return null;
+        options[1].Value.pszValue = AllocString(write.ProxyServer);
+        options[2].Value.pszValue = AllocString(write.ProxyOverride);
+        options[3].Value.pszValue = AllocString(write.AutoConfigURL);
       }
-      if (!InternetQueryOptionW(IntPtr.Zero, INTERNET_OPTION_PER_CONNECTION_OPTION, ref list, ref size))
-        throw new Win32Exception(Marshal.GetLastWin32Error());
+      bool success = write != null
+        ? InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_PER_CONNECTION_OPTION, ref list, size)
+        : InternetQueryOptionW(IntPtr.Zero, INTERNET_OPTION_PER_CONNECTION_OPTION, ref list, ref size);
+      if (!success) {
+        int error = Marshal.GetLastWin32Error();
+        throw new Win32Exception(error, string.Format(
+          "{0} failed (flagsOption={1}, optionError={2}, Win32={3}): {4}",
+          write != null ? "InternetSetOptionW" : "InternetQueryOptionW",
+          flagsOption, list.dwOptionError, error, new Win32Exception(error).Message));
+      }
+      if (write != null) return null;
       return new Connection {
         Flags = options[0].Value.dwValue,
         ProxyServer = Marshal.PtrToStringUni(options[1].Value.pszValue),

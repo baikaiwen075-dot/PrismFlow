@@ -15,7 +15,7 @@ type ProxyValues = Partial<Record<typeof strings[number], string>> & {
   Connection?: { Flags: number } & Record<typeof strings[number], string | null>;
 };
 export const DEFAULT_SYSTEM_PROXY_BYPASS = [
-  '<local>', 'localhost', '127.0.0.1', '127.*', '::1', '[::1]', '10.*',
+  '<local>', 'localhost', '127.0.0.1', '127.*', '[::1]', '10.*',
   ...Array.from({ length: 16 }, (_, i) => `172.${16 + i}.*`), '192.168.*',
 ] as const;
 const registry = String.raw`Software\Microsoft\Windows\CurrentVersion\Internet Settings`;
@@ -45,8 +45,15 @@ const notify = `foreach ($option in @(39,37)) {
 export const adminScript = `$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)`;
 
+// WinINet treats unbracketed colons as port separators, even in IPv6 wildcards.
+function bracketBypassIPv6(entry: string): string {
+  if (entry.includes('://') || entry.includes('[') || entry.includes(']')) return entry;
+  return entry.indexOf(':') !== entry.lastIndexOf(':') ? `[${entry.trim()}]` : entry;
+}
+
 export function formatBypass(bypass: readonly string[]): string {
-  return [...new Set(bypass.flatMap((item) => item.split(';')).map((item) => item.trim()).filter(Boolean))].join(';');
+  const entries = bypass.flatMap((item) => item.split(';')).map((item) => item.trim()).filter(Boolean);
+  return [...new Set(entries.map(bracketBypassIPv6))].join(';');
 }
 
 function parseBackup(json: string): ProxyValues {
@@ -75,7 +82,13 @@ function applyConnection(values: ProxyValues, restore: boolean): string {
   const legacyFlags = auto === undefined ? `(${flatFlags} -bor ([PrismWinInet]::Read().Flags -band 8))` : flatFlags;
   const flags = restore ? connection?.Flags ?? legacyFlags : manual;
   const source = restore && connection ? connection : values;
-  const args = strings.map((key) => psString(!restore && key === 'AutoConfigURL' ? '' : source[key] ?? ''));
+  const args = strings.map((key) => {
+    if (!restore && key === 'AutoConfigURL') return psString('');
+    const value = source[key] ?? '';
+    // A legacy backup may contain bare IPv6. Leave the flat registry value untouched.
+    if (restore && key === 'ProxyOverride') return psString(value.split(';').map(bracketBypassIPv6).join(';'));
+    return psString(value);
+  });
   return `[PrismWinInet]::Apply(${flags}, ${args.join(', ')})`;
 }
 

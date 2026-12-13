@@ -177,6 +177,7 @@ export class CoreProcessManager {
   constructor(
     private readonly executable: string, private readonly runtime: string, private readonly onLog: LogListener,
     private readonly onExit: (status: CoreStatus) => void,
+    private readonly io = { launchCore, portReady },
   ) {}
 
   get clashEndpoint(): ClashEndpoint | undefined { return this.endpoint; }
@@ -204,6 +205,7 @@ export class CoreProcessManager {
   async startProxy(nodeId: string, configJson: string, settings: AppSettings, signal?: AbortSignal): Promise<void> {
     if (this.process) throw new Error('sing-box is already running');
     signal?.throwIfAborted();
+    const { launchCore, portReady } = this.io;
     const endpoint = extractClashEndpoint(configJson);
     const checkSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(400)]) : AbortSignal.timeout(400);
     if (await portReady(settings.mixedPort, checkSignal)) {
@@ -212,14 +214,17 @@ export class CoreProcessManager {
     if (endpoint && await portReady(endpoint.port, checkSignal)) {
       throw new Error(`PORT_IN_USE:${endpoint.port}`);
     }
+    signal?.throwIfAborted();
     const process = await launchCore(this.executable, this.runtime, withRuntimeCache(configJson, this.runtime), this.onLog);
     this.process = process;
     void process.closed.then(({ error }) => {
       if (this.process !== process) return;
+      const wasRunning = this.status.running;
       this.process = undefined;
       this.endpoint = undefined;
-      this.status = { running: false, error: error ?? 'sing-box stopped unexpectedly' };
-      this.onExit(this.getCoreStatus());
+      this.status = { running: false, error: error ?? (wasRunning ? 'sing-box stopped unexpectedly' : 'sing-box exited during startup') };
+      // Failed starts already reject to the caller, which owns rollback.
+      if (wasRunning) this.onExit(this.getCoreStatus());
     });
     try {
       await waitForCore(process, async (signal) => {
@@ -231,12 +236,16 @@ export class CoreProcessManager {
         await response.body?.cancel();
         return response.ok && await portReady(settings.mixedPort, signal);
       }, signal);
+      signal?.throwIfAborted();
       if (this.process !== process) throw new Error('sing-box exited during startup');
       this.endpoint = endpoint;
       this.status = { running: true, nodeId, startedAt: Date.now() };
     } catch (error) {
-      await this.stopProxy();
-      this.status = { running: false, error: (error as Error).message };
+      if (this.process === process) {
+        this.process = undefined;
+        this.status = { running: false, error: (error as Error).message };
+        await process.stop();
+      }
       throw error;
     }
   }
@@ -250,6 +259,7 @@ export class CoreProcessManager {
   }
 
   async restartProxy(nodeId: string, configJson: string, settings: AppSettings, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     await this.stopProxy();
     await this.startProxy(nodeId, configJson, settings, signal);
   }

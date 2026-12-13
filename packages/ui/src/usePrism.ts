@@ -235,6 +235,8 @@ export function usePrismController() {
       return true
     }
     return run(async () => {
+      // A tray action or wake restart can change the live connection between status polls.
+      if (platform.platform === 'windows') await refreshStatus()
       const node = current.nodes.find(({ id }) => id === statusRef.current.nodeId)
       if (changed('perAppProxy') && ['browser', 'android'].includes(platform.platform)) {
         await bridge.setPerAppProxy(settings.perAppProxy)

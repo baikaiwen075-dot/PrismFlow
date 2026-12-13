@@ -237,11 +237,13 @@ function buildRouting(
       chinaDnsTags = tagsFor(urls, (source) => geoRuleSetKey(source.pathname) === 'geosite-cn');
     }
   }
+  // Windows mixed-only connections also need interface changes to refresh long-lived sockets.
+  const autoDetect = platform === 'windows' || (settings.tunEnabled && platform !== 'android');
   const route = {
     rules: routeRules,
     final: settings.routingMode === 'direct' ? 'direct' : 'proxy',
     ...(ruleSets.size ? { rule_set: [...ruleSets.values()] } : {}),
-    ...(settings.tunEnabled && platform !== 'android' ? { auto_detect_interface: true } : {}),
+    ...(autoDetect ? { auto_detect_interface: true } : {}),
     ...(modern ? { default_domain_resolver: directDnsResolver(settings.ipv6Enabled === true) } : {}),
   };
   return { route, chinaDnsTags, aiDomains: [...aiDomains] };

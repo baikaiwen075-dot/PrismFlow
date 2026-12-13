@@ -13,9 +13,15 @@ export function psString(value: string): string {
 }
 
 export async function runPowerShell(script: string): Promise<string> {
-  const encoded = Buffer.from("$ErrorActionPreference = 'Stop'\n[Console]::OutputEncoding = [Text.Encoding]::UTF8\n" + script, 'utf16le').toString('base64');
+  // WinINet interop plus a long bypass list can exceed the Windows command-line
+  // limit. Keep the entire script (including private proxy values) off argv.
+  const bootstrap = "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; " +
+    "& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd()))))";
   const { executable, cwd } = windowsShell();
-  const { stdout } = await promisify(execFile)(executable,
-    ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], { cwd, windowsHide: true, timeout: 60_000 });
+  const task = promisify(execFile)(executable,
+    ['-NoProfile', '-NonInteractive', '-Command', bootstrap], { cwd, windowsHide: true, timeout: 60_000 });
+  // If PowerShell exits early, execFile reports its error and stderr.
+  task.child.stdin?.on('error', () => {}).end(Buffer.from(script, 'utf8').toString('base64'));
+  const { stdout } = await task;
   return stdout;
 }

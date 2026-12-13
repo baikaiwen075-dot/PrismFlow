@@ -1,12 +1,52 @@
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  adminScript, formatBypass, readProxyScript, WindowsSystemProxy, writeProxyScript,
+  adminScript, DEFAULT_SYSTEM_PROXY_BYPASS, formatBypass, readProxyScript, WindowsSystemProxy, writeProxyScript,
 } from '../main/services/windowsSystemProxy';
+import { winInetInterop } from '../main/services/winInet';
+import { psString, runPowerShell } from '../main/services/windowsShell';
 import { temporaryDirectory } from './fixtures';
 
 describe('WindowsSystemProxy', () => {
+  it('bypasses strict loopback forms and precisely the private IPv4 ranges by default', async () => {
+    const expected = [
+      '<local>', 'localhost', '127.0.0.1', '127.*', '::1', '[::1]', '10.*',
+      '172.16.*', '172.17.*', '172.18.*', '172.19.*', '172.20.*', '172.21.*', '172.22.*', '172.23.*',
+      '172.24.*', '172.25.*', '172.26.*', '172.27.*', '172.28.*', '172.29.*', '172.30.*', '172.31.*', '192.168.*',
+    ];
+    expect(DEFAULT_SYSTEM_PROXY_BYPASS).toEqual(expected);
+    const execute = vi.fn(async (script: string) => script === readProxyScript ? '{}' : '');
+    const proxy = new WindowsSystemProxy(await temporaryDirectory(), execute);
+    await proxy.set('set', '127.0.0.1', 1234);
+    const manual = execute.mock.calls[1][0];
+    expect(manual).toContain(`[PrismWinInet]::Apply(3, ${psString('127.0.0.1:1234')}, ${psString(expected.join(';'))}, ${psString('')})`);
+    expect(manual.indexOf('[PrismWinInet]::Apply(')).toBeLessThan(manual.indexOf('$key.SetValue('));
+    expect(manual.indexOf('$key.SetValue(')).toBeLessThan(manual.indexOf('@(39,37)'));
+    await proxy.set('clear', '127.0.0.1', 1234);
+    expect(execute.mock.calls[2][0]).toContain(`[PrismWinInet]::Apply(1, ${Array(3).fill(psString('')).join(', ')})`);
+    await proxy.set('set', '::1', 1234, ['example.com', 'example.com']);
+    expect(execute.mock.calls[3][0]).toContain(`[PrismWinInet]::Apply(3, ${psString('[::1]:1234')}, ${psString('example.com')}`);
+  });
+
+  it.runIf(process.platform === 'win32')('compiles the native API and parses scripts without reading or changing any settings', async () => {
+    const scripts = [readProxyScript, writeProxyScript({ ProxyEnable: 1 }), writeProxyScript({}, true)];
+    // Only compile the interop definitions and parse the PowerShell bodies. Never invoke them.
+    const parse = scripts.map((script) => `[scriptblock]::Create(${psString(script.slice(winInetInterop.length))}) | Out-Null`);
+    const result = await runPowerShell([
+      "$WarningPreference = 'Stop'", winInetInterop, ...parse,
+      '$marshal = [Runtime.InteropServices.Marshal]',
+      '[IntPtr]::Size',
+      '$marshal::SizeOf([type][PrismWinInet+INTERNET_PER_CONN_OPTION_UNION])',
+      '$marshal::SizeOf([type][PrismWinInet+INTERNET_PER_CONN_OPTION])',
+      "$marshal::OffsetOf([type][PrismWinInet+INTERNET_PER_CONN_OPTION], 'Value').ToInt32()",
+      '$marshal::SizeOf([type][PrismWinInet+INTERNET_PER_CONN_OPTION_LIST])',
+      "$marshal::OffsetOf([type][PrismWinInet+INTERNET_PER_CONN_OPTION_LIST], 'pOptions').ToInt32()",
+    ].join('\n'));
+    const layout = result.trim().split(/\s+/).map(Number);
+    expect(layout).toEqual(layout[0] === 8 ? [8, 8, 16, 8, 32, 24] : [4, 8, 12, 4, 20, 16]);
+  }, 20_000);
+
   it('builds fixed HKCU and WinINET commands with normalized bypass values', () => {
     expect(readProxyScript).toContain('CurrentUser.OpenSubKey');
     expect(readProxyScript).toContain('Internet Settings');
@@ -14,8 +54,102 @@ describe('WindowsSystemProxy', () => {
     const script = writeProxyScript({ ProxyEnable: 1, ProxyOverride: "'; Write-Output injected" });
     expect(script).toContain("SetValue('ProxyEnable', 1, 'DWord')");
     expect(script).toContain('InternetSetOptionW');
+    expect(script).toContain('INTERNET_OPTION_PER_CONNECTION_OPTION = 75');
+    expect(script).toContain('InternetSetOptionW(IntPtr.Zero, INTERNET_OPTION_PER_CONNECTION_OPTION, ref list, size)');
+    expect(readProxyScript).toContain('INTERNET_PER_CONN_FLAGS_UI');
+    expect(readProxyScript).toContain('InternetQueryOptionW(IntPtr.Zero');
+    expect(readProxyScript).toContain('GlobalFree(value)');
     expect(script).toContain('@(39,37)');
     expect(script).not.toContain('Write-Output injected');
+  });
+
+  it('restores independent WinINet flags, a disabled PAC and missing flat keys after a crash', async () => {
+    const dir = await temporaryDirectory();
+    const previous = {
+      ProxyEnable: 0, ProxyOverride: '', AutoDetect: true,
+      Connection: { Flags: 9, ProxyServer: 'example.com:8080', ProxyOverride: null, AutoConfigURL: 'https://example.com/p.pac' },
+    };
+    const execute = vi.fn(async (script: string) => script === readProxyScript ? JSON.stringify(previous) : '');
+    const proxy = new WindowsSystemProxy(dir, execute);
+    await proxy.set('set', '127.0.0.1', 1234);
+    await proxy.set('set', '127.0.0.1', 2345);
+    const backup = JSON.parse(await readFile(join(dir, 'system-proxy-recovery.json'), 'utf8'));
+    expect(backup).toEqual(previous);
+    await new WindowsSystemProxy(dir, execute).restore();
+    const restore = execute.mock.calls[3][0];
+    expect(restore).toContain(`[PrismWinInet]::Apply(9, ${psString('example.com:8080')}, ${psString('')}, ${psString(previous.Connection.AutoConfigURL)})`);
+    expect(restore).toContain("DeleteValue('ProxyServer', $false)");
+    expect(restore).toContain("DeleteValue('AutoConfigURL', $false)");
+    expect(restore).toContain("SetValue('ProxyOverride', ");
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it.each([[true, 15], [false, 7], [1, 15], [0, 7]] as const)('honors AutoDetect=%s in flat journals', (AutoDetect, flags) => {
+    const script = writeProxyScript({ ProxyEnable: 1, AutoConfigURL: 'https://example.com/p.pac', AutoDetect }, true);
+    expect(script).toContain(`[PrismWinInet]::Apply(${flags},`);
+    expect(writeProxyScript({ ProxyEnable: 1 }, true)).toContain('[PrismWinInet]::Read().Flags -band 8');
+  });
+
+  it('serializes crash restoration behind an in-flight apply and ahead of reconnect', async () => {
+    const dir = await temporaryDirectory();
+    const original = { ProxyEnable: 0, AutoDetect: true };
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    let begun!: () => void;
+    const applying = new Promise<void>((resolve) => { begun = resolve; });
+    const execute = vi.fn(async (script: string) => {
+      if (script === readProxyScript) return JSON.stringify(original);
+      if (script.includes(psString('127.0.0.1:1234'))) { begun(); await blocked; }
+      return '';
+    });
+    const proxy = new WindowsSystemProxy(dir, execute);
+    const first = proxy.set('set', '127.0.0.1', 1234);
+    await applying;
+    const crash = proxy.restore();
+    const second = proxy.set('set', '127.0.0.1', 2345);
+    expect(execute).toHaveBeenCalledTimes(2);
+    release();
+    await Promise.all([first, crash, second]);
+    expect(execute.mock.calls[2][0]).toBe(writeProxyScript(original, true));
+    expect(execute.mock.calls[3][0]).toBe(readProxyScript);
+    expect(execute.mock.calls[4][0]).toContain(psString('127.0.0.1:2345'));
+    expect(await readdir(dir)).toEqual(['system-proxy-recovery.json']);
+    await proxy.set('keep', '', 0);
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it('retains the journal on failed restore and rejects malformed recovery data before PowerShell runs', async () => {
+    const dir = await temporaryDirectory();
+    const path = join(dir, 'system-proxy-recovery.json');
+    const execute = vi.fn(async () => '').mockRejectedValueOnce(new Error('notification failed'));
+    const proxy = new WindowsSystemProxy(dir, execute);
+    await writeFile(path, '{"ProxyEnable":0,"AutoDetect":true}');
+    await expect(proxy.restore()).rejects.toThrow('notification failed');
+    expect(await readdir(dir)).toEqual(['system-proxy-recovery.json']);
+    await proxy.restore();
+    expect(await readdir(dir)).toEqual([]);
+    for (const bad of [{ AutoDetect: '1' }, { Connection: { Flags: '1); exit' } }, { Unknown: true }]) {
+      await writeFile(path, JSON.stringify(bad));
+      await expect(proxy.restore()).rejects.toThrow('Invalid');
+    }
+    expect(execute).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries an active restore once before reconnect and keeps the original backup if both attempts fail', async () => {
+    const dir = await temporaryDirectory();
+    const original = { ProxyEnable: 0, AutoDetect: true };
+    const restore = writeProxyScript(original, true);
+    const execute = vi.fn(async (script: string) => script === readProxyScript ? JSON.stringify(original) : '');
+    const proxy = new WindowsSystemProxy(dir, execute);
+    await proxy.set('set', '127.0.0.1', 1234);
+    execute.mockRejectedValueOnce(new Error('transient failure'));
+    await Promise.all([proxy.restore(), proxy.set('set', '127.0.0.1', 2345)]);
+    expect(execute.mock.calls.slice(2, 5)).toEqual([[restore], [restore], [readProxyScript]]);
+    expect(execute.mock.calls[5][0]).toContain(psString('127.0.0.1:2345'));
+    execute.mockRejectedValue(new Error('persistent failure'));
+    await expect(proxy.restore()).rejects.toThrow('persistent failure');
+    expect(execute).toHaveBeenCalledTimes(8);
+    expect(JSON.parse(await readFile(join(dir, 'system-proxy-recovery.json'), 'utf8'))).toEqual(original);
   });
 
   it('snapshots once, preserves absent values and restores from a fresh instance', async () => {

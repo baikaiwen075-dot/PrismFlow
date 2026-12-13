@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inflateSync } from 'node:zlib';
 import { beforeAll, expect, it, vi } from 'vitest';
-import { setWindowStatusIcon, type TrayColorState } from '../main/services/trayManager';
+import { resolveTrayColorState, setWindowStatusIcon, type TrayColorState } from '../main/services/trayManager';
 
 vi.mock('electron', () => ({
   app: { isPackaged: true, getAppPath: () => fileURLToPath(new URL('../../', import.meta.url)) },
@@ -13,7 +13,7 @@ vi.mock('electron', () => ({
 const dist = new URL('../../dist/', import.meta.url);
 const colors = {
   idle: [0x00, 0x7a, 0xff],
-  core: [0x34, 0xc7, 0x59],
+  core: [0x00, 0x7a, 0xff],
   proxy: [0xff, 0x3b, 0x30],
   tun: [0xaf, 0x52, 0xde],
 };
@@ -31,6 +31,14 @@ beforeAll(() => {
     windowsHide: true,
   });
 }, 15_000);
+
+it('switches from TUN to system proxy and uses blue for core-only or disconnected states', () => {
+  expect(resolveTrayColorState(true, 'set', true)).toBe('tun');
+  expect(resolveTrayColorState(true, 'set', false)).toBe('proxy');
+  expect(resolveTrayColorState(true, 'clear', false)).toBe('core');
+  expect(resolveTrayColorState(true, 'keep', false)).toBe('core');
+  expect(resolveTrayColorState(false, 'set', true)).toBe('idle');
+});
 
 it('builds four state ICOs with valid 16, 32, 48 and 256 px PNG frames', () => {
   for (const [state, color] of Object.entries(colors)) {

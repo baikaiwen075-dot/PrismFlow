@@ -211,6 +211,12 @@ function allProtocolOptions(): SingBoxConfigOptions & { nodes: ProxyNode[] } {
   };
 }
 
+function windowsHysteriaConfig(tunEnabled: boolean) {
+  return buildSingBoxConfig(configOptions({ systemProxyMode: 'set', tunEnabled }, {
+    platform: 'windows', node: hysteria2, schema: 'modern',
+  }));
+}
+
 const configuredSingBox = process.env.PRISMFLOW_SING_BOX_PATH;
 const singBox = configuredSingBox ?? (process.env.APPDATA && join(process.env.APPDATA, 'PrismFlow', 'bin', 'sing-box.exe'));
 const hasSingBox114 = singBox && existsSync(singBox) && /^sing-box version 1\.14\.\d+\r?$/m.test(
@@ -218,6 +224,8 @@ const hasSingBox114 = singBox && existsSync(singBox) && /^sing-box version 1\.14
 );
 
 it.skipIf(!configuredSingBox && !hasSingBox114).each([
+  ['Windows Hysteria2 and DoH without TUN', () => windowsHysteriaConfig(false)],
+  ['Windows Hysteria2 and DoH with TUN', () => windowsHysteriaConfig(true)],
   ['multi-node routing', () => buildSingBoxConfig(multiNodeOptions())],
   ['all nine live protocols', () => buildSingBoxConfig(allProtocolOptions())],
   ['all nine probe protocols', () => {
@@ -489,6 +497,19 @@ describe('buildSingBoxConfig', () => {
       schema: 'modern',
     }));
     expect(config.route).toHaveProperty('rules', [{ action: 'sniff' }, { port: 53, action: 'hijack-dns' }]);
+  });
+
+  it.each([
+    ['windows', false, true],
+    ['windows', true, true],
+    ['android', false, false],
+    ['android', true, false],
+    [undefined, false, false],
+    [undefined, true, true],
+  ] as const)('selects interface monitoring for %s with TUN=%s', (platform, tunEnabled, enabled) => {
+    const { route } = buildSingBoxConfig(configOptions({ tunEnabled }, { platform, schema: 'modern' }));
+    if (enabled) expect(route).toHaveProperty('auto_detect_interface', true);
+    else expect(route).not.toHaveProperty('auto_detect_interface');
   });
 
   it('enables TUN, LAN binding and fake IP with IPv4-only defaults and an independent Clash API binding', () => {

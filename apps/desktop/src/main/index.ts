@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeTheme, net, screen, shell } from 'electron';
+import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeTheme, net, powerMonitor, screen, shell } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { mkdir, rm, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -19,6 +19,7 @@ import {
 } from './services/elevation';
 import { electronFetch } from './services/electronFetch';
 import { createDesktopFetch } from './services/networkClient';
+import { watchPowerResume, type ActiveCore } from './services/powerRecovery';
 import { createProbeRunner } from './services/probeRunner';
 import { isMissing, StateStore } from './services/stateStore';
 import { fetchSubscription } from './services/subscriptionFetcher';
@@ -85,7 +86,8 @@ async function runDesktop(
   applyNativeTheme(saved.settings.theme);
   let activeSystemProxy: SystemProxyMode = saved.settings.systemProxyMode;
   let activeTun = saved.settings.tunEnabled;
-  let activeCore: { nodeId: string; config: string; settings: AppSettings } | undefined;
+  let activeCore: ActiveCore | undefined;
+  let starting: Promise<void> | undefined;
   let telemetry: AbortController | undefined;
   let clash: ClashApiClient | undefined;
   let exiting = false;
@@ -107,14 +109,19 @@ async function runDesktop(
   const report = (error: unknown) => log({ level: 'error', message: (error as Error).message, timestamp: Date.now() });
 
   const core = new CoreProcessManager(executable, runtime, log, (status) => {
+    recovery?.cancel();
     activeCore = undefined;
     stopTelemetry();
+    // Serialized with proxy writes, independent of long-running downloads on the desktop queue.
+    if (windows) void systemProxy.restore().catch(report);
     refreshTray();
     report(new Error(status.error));
-    if (windows) void queue(async () => {
-      if (!core.getCoreStatus().running) await systemProxy.restore();
-    }).catch(report);
   });
+  const recovery = windows ? watchPowerResume(powerMonitor, {
+    signal: shutdown.signal, queue, report,
+    current: () => core.getCoreStatus().running ? activeCore : undefined,
+    restart: restartSession,
+  }) : undefined;
   const probes = createProbeRunner(executable, runtime, async () => probeSchema(await core.getCoreVersion()));
   const fetchNetwork = createDesktopFetch({
     getLocalProxyPort: () => core.getCoreStatus().running ? activeCore?.settings.mixedPort : undefined,
@@ -164,18 +171,17 @@ async function runDesktop(
     clash = undefined;
   }
 
-  async function applySystemProxy(...args: Parameters<PrismBridge['setSystemProxy']>): Promise<void> {
-    activeSystemProxy = args[0];
-    if (!windows) {
-      refreshTray();
-      return;
+  async function applySystemProxy(
+    mode: SystemProxyMode, port = activeCore?.settings.mixedPort, bypass?: string[],
+  ): Promise<void> {
+    if (windows) {
+      if (mode === 'set' && (!core.getCoreStatus().running || port === undefined)) {
+        await systemProxy.restore();
+      } else {
+        await systemProxy.set(mode, '127.0.0.1', port ?? saved.settings.mixedPort, bypass);
+      }
     }
-    if (args[0] === 'set' && !core.getCoreStatus().running) {
-      await systemProxy.restore();
-      refreshTray();
-      return;
-    }
-    await systemProxy.set(...args);
+    activeSystemProxy = mode;
     refreshTray();
   }
 
@@ -189,7 +195,15 @@ async function runDesktop(
     }
   }
 
-  async function start(
+  async function start(...args: Parameters<typeof startCore>): Promise<void> {
+    // A status poll during the gap between children must not turn a settings
+    // change into an offline-only save. Don't wait on unrelated queued work.
+    starting = startCore(...args);
+    try { await starting; }
+    finally { starting = undefined; }
+  }
+
+  async function startCore(
     nodeId: string, config: string, settings: AppSettings, restart: boolean, trustedConfig = false,
   ): Promise<void> {
     shutdown.signal.throwIfAborted();
@@ -218,7 +232,7 @@ async function runDesktop(
       if (restart || core.getCoreStatus().running) await core.restartProxy(nodeId, effectiveConfig, settings, shutdown.signal);
       else await core.startProxy(nodeId, effectiveConfig, settings, shutdown.signal);
       activeTun = settings.tunEnabled;
-      await applySystemProxy(settings.systemProxyMode, '127.0.0.1', settings.mixedPort);
+      await applySystemProxy(settings.systemProxyMode, settings.mixedPort);
       const endpoint = core.clashEndpoint;
       if (!core.getCoreStatus().running) throw new Error('sing-box stopped during startup');
       if (endpoint) {
@@ -237,6 +251,7 @@ async function runDesktop(
   }
 
   async function stop(): Promise<void> {
+    recovery?.cancel();
     activeCore = undefined;
     stopTelemetry();
     try {
@@ -251,8 +266,10 @@ async function runDesktop(
     await store.save(state);
     saved = state;
     applyNativeTheme(saved.settings.theme);
-    activeSystemProxy = state.settings.systemProxyMode;
-    activeTun = state.settings.tunEnabled;
+    if (!activeCore) {
+      activeSystemProxy = state.settings.systemProxyMode;
+      activeTun = state.settings.tunEnabled;
+    }
     refreshTray();
   }
 
@@ -279,6 +296,13 @@ async function runDesktop(
       platform, schema, clashApiSecret: randomUUID(),
     });
     await start(node.id, JSON.stringify(config), settings, core.getCoreStatus().running, true);
+  }
+
+  async function restartSession(current: ActiveCore): Promise<void> {
+    const settings = { ...current.settings, systemProxyMode: activeSystemProxy, tunEnabled: activeTun };
+    const node = saved.nodes.find(({ id }) => id === current.nodeId);
+    if (node) await configureFromTray(node, settings);
+    else await start(current.nodeId, current.config, settings, core.getCoreStatus().running);
   }
 
   const trayAction = (work: () => Promise<void>) => () => {
@@ -326,7 +350,10 @@ async function runDesktop(
   type IpcMethods = Omit<PrismBridge, 'onLog' | 'onTraffic' | 'onUpdateProgress' | 'testTcping' | 'testRealDelay' | 'testDownloadSpeed'>;
   const methods: IpcMethods = {
     getPlatformInfo: async () => ({ platform, arch: process.arch }),
-    getCoreStatus: async () => core.getCoreStatus(),
+    getCoreStatus: async () => {
+      await starting?.catch(() => {});
+      return core.getCoreStatus();
+    },
     getCoreVersion: () => core.getCoreVersion(),
     getAppVersion: async () => app.getVersion(),
     checkAppUpdate: (repo) => checkAppUpdate(app.getVersion(), repo, shutdown.signal, fetchNetwork),
@@ -354,7 +381,10 @@ async function runDesktop(
       await shell.openExternal(new URL(url).href);
     },
     startProxy: (...args) => queue(() => start(...args, false)),
-    stopProxy: () => queue(stop),
+    stopProxy: () => {
+      recovery?.cancel();
+      return queue(stop);
+    },
     restartProxy: (...args) => queue(() => start(...args, true)),
     loadState: async () => saved,
     saveState: (state) => queue(() => save(state)),
@@ -374,7 +404,8 @@ async function runDesktop(
     syncNativeTheme: async (theme) => applyNativeTheme(theme),
     fetchSubscription: (url, userAgent) => fetchSubscription(url, userAgent, undefined, fetchNetwork),
     cancelTests: () => probes.cancelTests(),
-    setSystemProxy: (...args) => queue(() => applySystemProxy(...args)),
+    // Only the running core's loopback listener is a valid system proxy target.
+    setSystemProxy: (mode, _host, _port, bypass) => queue(() => applySystemProxy(mode, activeCore?.settings.mixedPort, bypass)),
     checkAdminPrivileges: async () => currentIsAdmin,
     ...(windows ? {
       relaunchAsAdmin: async () => {
@@ -433,12 +464,7 @@ async function runDesktop(
             if (!nextVersion) throw new Error('Downloaded sing-box binary failed version check');
             if (previous) {
               send('updateProgress', { target: 'core', stage: 'restarting', message: nextVersion });
-              const node = saved.nodes.find(({ id }) => id === previous.nodeId);
-              if (node) {
-                await configureFromTray(node, { ...previous.settings, systemProxyMode: activeSystemProxy });
-              } else {
-                await start(previous.nodeId, previous.config, { ...previous.settings, systemProxyMode: activeSystemProxy }, false);
-              }
+              await restartSession(previous);
             }
           });
           send('updateProgress', { target: 'core', stage: 'done', message: nextVersion ?? undefined });
@@ -549,7 +575,7 @@ async function runDesktop(
     toggleSystemProxy: trayAction(async () => {
       const systemProxyMode = saved.settings.systemProxyMode === 'set' ? 'clear' : 'set';
       const settings = { ...saved.settings, systemProxyMode } satisfies AppSettings;
-      await applySystemProxy(systemProxyMode, '127.0.0.1', settings.mixedPort);
+      await applySystemProxy(systemProxyMode);
       await save({ ...saved, settings });
       window?.reload();
     }),

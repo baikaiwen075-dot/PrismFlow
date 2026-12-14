@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { describe, expect, it } from 'vitest';
+import { assert, describe, expect, it } from 'vitest';
 import { parseProxyUri, parseProxyUris, serializeProxyUri } from '../parsers/uri.js';
 import type { ProxyNode } from '../types.js';
 
@@ -121,6 +121,67 @@ describe('proxy share links', () => {
     expect(restored).toBeTruthy();
     expect(connectionFields(restored)).toEqual(connectionFields(node));
     expect(restored.id).not.toBe(node.id);
+  });
+
+  it.each([
+    'hy2://fake@example.com:443?obfs=none&sni=www.bing.com&insecure=1&alpn=h3',
+    'hysteria2://fake@example.com:443?obfs=%20None%20&obfs-password=stray&sni=www.bing.com&insecure=1&alpn=h3',
+    'hy2://fake@example.com:443?obfs=%20&obfsPassword=stray&sni=www.bing.com&insecure=1&alpn=h3',
+  ])('omits disabled obfuscation and stray passwords from %s', (uri) => {
+    const node = parseProxyUri(uri);
+    assert(node?.protocol === 'hysteria2');
+    expect(node.obfs).toBeUndefined();
+    expect(node.obfsPassword).toBeUndefined();
+    expect(node.tls).toMatchObject({ enabled: true, serverName: 'www.bing.com', insecure: true, alpn: ['h3'] });
+    const link = serializeProxyUri({ ...node, obfs: ' NONE ', obfsPassword: 'stray' });
+    expect(link).not.toMatch(/[?&]obfs(?:-password)?=/i);
+    expect(connectionFields(parseProxyUri(link)!)).toEqual(connectionFields(node));
+  });
+
+  it.each(['Salamander', 'GeCkO', 'unsupported'])('preserves normalized obfs %s for validation', (obfs) => {
+    const node = parseProxyUri(`hy2://fake@example.com?obfs=%20${obfs}%20&obfs-password=FakeCase`);
+    expect(node).toMatchObject({ obfs: obfs.toLowerCase(), obfsPassword: 'FakeCase' });
+  });
+
+  it('does not infer TLS settings from a disabled VLESS fingerprint', () => {
+    const node = parseProxyUri(`vless://${uuid}@example.com:443?flow=none&fp=none`);
+    assert(node?.protocol === 'vless');
+    expect(node.flow).toBeUndefined();
+    expect(node.tls).toBeUndefined();
+    expect(serializeProxyUri(node)).not.toContain('?');
+  });
+
+  it.each(['none', '%20NONE%20', '%20', ''])('omits disabled VLESS flow and TLS fingerprint "%s"', (value) => {
+    const node = parseProxyUri(`vless://${uuid}@example.com:443?flow=${value}&fp=${value}&security=tls&encryption=NONE`);
+    assert(node?.protocol === 'vless');
+    expect(node.flow).toBeUndefined();
+    expect(node.encryption).toBe('none');
+    expect(node.tls?.enabled).toBe(true);
+    expect(node.tls?.fingerprint).toBeUndefined();
+    const link = serializeProxyUri({ ...node, flow: 'None', tls: { enabled: true, fingerprint: ' NONE ' } });
+    expect(link).not.toMatch(/[?&](flow|fp)=/);
+    expect(connectionFields(parseProxyUri(link)!)).toEqual(connectionFields(node));
+  });
+
+  it.each(['none', '%20None%20%3Btls', '%20%3Btls', '%3Btls'])('drops disabled SS plugin "%s" but keeps method none', (value) => {
+    const node = parseProxyUri(`ss://${base64('none:')}@example.com:8388/?plugin=${value}`);
+    assert(node?.protocol === 'shadowsocks');
+    expect(node).toMatchObject({ method: 'none', password: '' });
+    expect(node.plugin).toBeUndefined();
+    expect(node.pluginOpts).toBeUndefined();
+    const link = serializeProxyUri({ ...node, plugin: ' none ', pluginOpts: 'tls' });
+    expect(link).not.toContain('plugin=');
+    expect(connectionFields(parseProxyUri(link)!)).toEqual(connectionFields(node));
+  });
+
+  it('omits disabled fingerprints from VMess JSON without stripping security none', () => {
+    const node = parseProxyUri('vmess://' + base64(JSON.stringify({ ...secureVmess, fp: 'none', scy: 'none' })));
+    assert(node?.protocol === 'vmess');
+    expect(node.security).toBe('none');
+    expect(node.tls?.fingerprint).toBeUndefined();
+    const link = serializeProxyUri({ ...node, tls: { enabled: true, fingerprint: ' NONE ' } });
+    const json = Buffer.from(link.slice('vmess://'.length), 'base64').toString();
+    expect(JSON.parse(json)).not.toHaveProperty('fp');
   });
 
   it.each(['ws', 'http', 'httpupgrade'])('preserves VLESS transport %s', (type) => {

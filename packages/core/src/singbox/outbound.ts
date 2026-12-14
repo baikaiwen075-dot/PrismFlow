@@ -1,6 +1,7 @@
 import { normalizeEndpoint } from '../parsers/shared.js';
 import { parseProxyUri, serializeProxyUri } from '../parsers/uri.js';
 import type { AppSettings, ProxyNode, SingBoxConfigOptions, TlsSettings, TransportSettings } from '../types.js';
+import { normalizeNodeOptions } from '../utils/node-options.js';
 
 const shadowsocksMethods = new Set([
   'none', 'aes-128-gcm', 'aes-192-gcm', 'aes-256-gcm',
@@ -20,7 +21,8 @@ function isIpPrefix(value: string): boolean {
     normalizeEndpoint(address, 1)?.server === address;
 }
 
-export function isUsableSecondaryNode(node: ProxyNode, schema?: SingBoxConfigOptions['schema']): boolean {
+export function isUsableSecondaryNode(input: ProxyNode, schema?: SingBoxConfigOptions['schema']): boolean {
+  const node = normalizeNodeOptions(input);
   const modern = schema === 'modern';
   if (!Number.isInteger(node.port) || !normalizeEndpoint(node.server, node.port)) return false;
   if (!parseProxyUri(serializeProxyUri(node), node.groupId)) return false;
@@ -120,17 +122,21 @@ function buildTransport(transport: TransportSettings | undefined): Record<string
 
 /** Builds a sing-box 1.11 outbound. Modern WireGuard uses an endpoint instead. */
 export function buildOutboundFromNode(
-  node: ProxyNode,
+  input: ProxyNode,
   tag = 'proxy',
   defaults?: Pick<AppSettings, 'hysteria2DefaultUpMbps' | 'hysteria2DefaultDownMbps'>,
   schema?: SingBoxConfigOptions['schema'],
 ): Record<string, unknown> {
+  const node = normalizeNodeOptions(input);
   const modern = schema === 'modern';
   const base = { type: node.protocol, tag, server: node.server, server_port: node.port };
   const tls = buildTls(node.tls, modern);
   const transport = buildTransport(node.transport);
   switch (node.protocol) {
     case 'vless':
+      if (node.flow && node.flow !== 'xtls-rprx-vision') {
+        throw new Error('This VLESS flow is unsupported by sing-box');
+      }
       if (node.encryption && node.encryption !== 'none') {
         throw new Error('This VLESS encryption mode is unsupported by sing-box');
       }

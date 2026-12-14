@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { describe, expect, it } from 'vitest';
+import { assert, describe, expect, it } from 'vitest';
 import { parseSubscriptionContent, parseSubscriptionUserInfo } from '../parsers/subscription.js';
 
 const uuid = '00000000-0000-4000-8000-000000000001';
@@ -151,6 +151,43 @@ describe('parseSubscriptionContent', () => {
           reserved: [1, 2, 3], allowedIps: ['192.0.2.0/24', '2001:db8::/32'], persistentKeepaliveInterval: 30 },
       ],
     });
+  });
+
+  it.each([
+    ['clash-yaml', [
+      'proxies:',
+      '  - {type: hysteria2, server: hy2.example.com, port: 443, password: fake, obfs: none, sni: tls.example.com, alpn: [h3], skip-cert-verify: true}',
+      '  - {type: vless, server: example.com, port: 443, uuid: ' + uuid + ', flow: none, encryption: NONE, tls: true, client-fingerprint: " None "}',
+      '  - {type: ss, server: ss.example.com, port: 8388, cipher: none, password: "", plugin: none, plugin-opts: {mode: tls}}',
+    ].join('\n')],
+    ['sing-box-json', JSON.stringify({
+      outbounds: [
+        { type: 'hysteria2', server: 'hy2.example.com', server_port: 443, password: 'fake',
+          obfs: { type: 'NONE', password: 'stray' },
+          tls: { enabled: true, server_name: 'tls.example.com', alpn: ['h3'], insecure: true } },
+        { type: 'vless', server: 'example.com', server_port: 443, uuid, flow: ' None ', encryption: ' NONE ',
+          tls: { enabled: true, utls: { enabled: true, fingerprint: 'none' } } },
+        { type: 'shadowsocks', server: 'ss.example.com', server_port: 8388, method: 'none',
+          password: '', plugin: ' NONE ', plugin_opts: 'obfs=tls' },
+      ],
+    })],
+  ])('clears disabled options in %s while preserving TLS and the Shadowsocks none cipher', (format, input) => {
+    const { nodes, errors, format: detectedFormat } = parseSubscriptionContent(input);
+    expect(detectedFormat).toBe(format);
+    expect(errors).toEqual([]);
+    expect(nodes).toHaveLength(3);
+    const [hy2, vless, ss] = nodes;
+    assert(hy2.protocol === 'hysteria2' && vless.protocol === 'vless' && ss.protocol === 'shadowsocks');
+    expect(hy2.tls).toMatchObject({ enabled: true, serverName: 'tls.example.com', alpn: ['h3'], insecure: true });
+    expect(hy2.obfs).toBeUndefined();
+    expect(hy2.obfsPassword).toBeUndefined();
+    expect(vless.flow).toBeUndefined();
+    expect(vless.encryption).toBe('none');
+    expect(vless.tls?.enabled).toBe(true);
+    expect(vless.tls?.fingerprint).toBeUndefined();
+    expect(ss).toMatchObject({ method: 'none', password: '' });
+    expect(ss.plugin).toBeUndefined();
+    expect(ss.pluginOpts).toBeUndefined();
   });
 
   it('keeps valid entries alongside unsupported transports and SOCKS variants', () => {

@@ -1,4 +1,5 @@
 import type { TlsSettings, TransportSettings } from '../types.js';
+import { optionalMode } from '../utils/node-options.js';
 import { normalizeEndpoint } from './shared.js';
 
 export class ShareLinkError extends Error {}
@@ -57,7 +58,7 @@ export function readTls(query: URLSearchParams, enabledByDefault = false): TlsSe
     'allowInsecure', 'allow_insecure', 'skip-cert-verify', 'skip_cert_verify', 'insecure', 'tlsAllowInsecure'))
     ?? (readFlag(queryValue(query, 'verify_cert')) === false ? true : undefined);
   const alpn = commaList(queryValue(query, 'alpn'));
-  const fingerprint = queryValue(query, 'fp');
+  const fingerprint = optionalMode(queryValue(query, 'fp'));
   const disableSni = readFlag(queryValue(query, 'disable_sni'));
   const publicKey = queryValue(query, 'pbk');
   const usesReality = security === 'reality' || mode === 'reality';

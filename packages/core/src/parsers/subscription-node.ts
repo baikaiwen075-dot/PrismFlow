@@ -1,4 +1,5 @@
 import type { ProxyNode, TlsSettings, TransportSettings } from '../types.js';
+import { normalizeNodeOptions, optionalMode } from '../utils/node-options.js';
 import { nodeFields, normalizeEndpoint } from './shared.js';
 
 type Data = Record<string, unknown>;
@@ -70,7 +71,7 @@ function readTls(data: Data, clash: boolean, implicit: boolean): TlsSettings | u
     serverName: string(clash ? data.servername ?? data.sni : tls?.server_name),
     insecure,
     alpn: strings(clash ? data.alpn : tls?.alpn),
-    fingerprint: string(clash ? data['client-fingerprint'] : (utls?.enabled === false ? undefined : utls?.fingerprint)),
+    fingerprint: optionalMode(clash ? data['client-fingerprint'] : (utls?.enabled === false ? undefined : utls?.fingerprint)),
     disableSni: boolean(clash ? data['disable-sni'] : tls?.disable_sni),
     ...(certificatePublicKeySha256 ? { certificatePublicKeySha256 } : {}),
     reality: enabled && publicKey && realityEnabled
@@ -222,10 +223,10 @@ export function importSubscriptionNode(value: unknown, section: Section, groupId
 
   switch (type) {
     case 'vless':
-      return {
+      return normalizeNodeOptions({
         ...base, protocol: 'vless', uuid: required(data.uuid, 'UUID'),
         flow: string(data.flow), encryption: string(data.encryption), tls: tls(), transport: transport(),
-      };
+      });
     case 'vmess':
       return {
         ...base, protocol: 'vmess', uuid: required(data.uuid, 'UUID'),
@@ -240,27 +241,29 @@ export function importSubscriptionNode(value: unknown, section: Section, groupId
       };
     case 'ss':
     case 'shadowsocks': {
-      const plugin = string(data.plugin);
+      const plugin = optionalMode(data.plugin);
       const obfs = clash && plugin === 'obfs';
       const method = required(clash ? data.cipher : data.method, 'cipher');
       return {
         ...base, protocol: 'shadowsocks', method,
         password: method === 'none' && data.password === '' ? '' : required(data.password, 'password'),
         plugin: obfs ? 'obfs-local' : plugin,
-        pluginOpts: pluginOptions(clash ? data['plugin-opts'] : data.plugin_opts, clash ? plugin : undefined),
+        pluginOpts: plugin
+          ? pluginOptions(clash ? data['plugin-opts'] : data.plugin_opts, clash ? plugin : undefined)
+          : undefined,
       };
     }
     case 'hy2':
     case 'hysteria2': {
       const obfs = asRecord(data.obfs);
-      return {
+      return normalizeNodeOptions({
         ...base, protocol: 'hysteria2', password: required(data.password, 'password'),
-        obfs: string(clash ? data.obfs : obfs?.type),
-        obfsPassword: string(clash ? data['obfs-password'] : obfs?.password),
+        obfs: string(obfs ? obfs.type : data.obfs),
+        obfsPassword: string(obfs ? obfs.password : data['obfs-password']),
         upMbps: readBandwidth(clash ? data.up : data.up_mbps),
         downMbps: readBandwidth(clash ? data.down : data.down_mbps),
         tls: tls(true),
-      };
+      });
     }
     case 'tuic':
       return {

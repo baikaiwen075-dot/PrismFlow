@@ -1,5 +1,8 @@
 import { useState, type FormEvent } from 'react'
-import { MANUAL_GROUP_ID, parseProxyUri, serializeProxyUri, type ProxyNode, type ProxyProtocol, type TlsSettings, type TransportSettings } from '@prismflow/core'
+import {
+  MANUAL_GROUP_ID, normalizeNodeOptions, parseProxyUri, serializeProxyUri,
+  type ProxyNode, type ProxyProtocol, type TlsSettings, type TransportSettings,
+} from '@prismflow/core'
 import { id, groupName, protocols, validateNode, validRuleValues } from '../model'
 import { usePrism } from '../usePrism'
 import type { Message } from '../i18n'
@@ -10,7 +13,8 @@ const protocolFields: Record<ProxyProtocol, InputSpec[]> = {
   vless: [['uuid', 'text', true], ['flow'], ['encryption']],
   vmess: [['uuid', 'text', true], ['alterId', 'number'], ['security'], ['transportHeaderType']],
   trojan: [['password', 'password', true]],
-  shadowsocks: [['method', 'text', true], ['password', 'password', true], ['plugin'], ['pluginOpts']],
+  // validateNode allows an empty Shadowsocks password only for the "none" cipher.
+  shadowsocks: [['method', 'text', true], ['password', 'password'], ['plugin'], ['pluginOpts']],
   hysteria2: [['password', 'password'], ['obfs'], ['obfsPassword', 'password'], ['upMbps', 'number'], ['downMbps', 'number']],
   tuic: [['uuid', 'text', true], ['password', 'password', true], ['congestionControl'], ['udpRelayMode'], ['zeroRttHandshake', 'checkbox']],
   wireguard: [['privateKey', 'password', true], ['peerPublicKey', 'text', true], ['preSharedKey', 'password'],
@@ -93,7 +97,9 @@ export function NodeEditor({ node, groupId, onSave, onClose }: {
     const data = new FormData(event.currentTarget)
     let parsed: ProxyNode | null
     try {
-      parsed = mode === 'rawUri' ? parseProxyUri(String(data.get('uri')), group) : readStructured(data, protocol)
+      parsed = mode === 'rawUri'
+        ? parseProxyUri(String(data.get('uri')), group)
+        : normalizeNodeOptions(readStructured(data, protocol))
       if (!parsed || !validateNode(parsed)) throw new Error('node')
     } catch { setProblem('invalidNode'); return }
     setProblem(undefined)

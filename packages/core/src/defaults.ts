@@ -1,4 +1,5 @@
 import type { AppSettings, PersistedState, ProxyNode, RoutingRule, ScenarioRule } from './types.js';
+import { normalizeNodeOptions } from './utils/node-options.js';
 import { isUdpOnlyProtocol } from './utils/nodes.js';
 import { geoRuleSetKey, resolveRuleSetSourceUrl } from './utils/semver.js';
 
@@ -269,10 +270,13 @@ export function normalizePersistedState(raw: unknown): PersistedState {
   const cleanedAdRuleSetUrls = sanitizeAdRuleSetUrls(settings.adRuleSetUrls);
   return {
     ...initial,
-    nodes: (raw.nodes as ProxyNode[]).map((node) =>
-      node?.metrics?.tcpingMs != null && isUdpOnlyProtocol(node.protocol)
+    nodes: (raw.nodes as ProxyNode[]).map((saved) => {
+      if (!saved) return saved;
+      const node = normalizeNodeOptions(saved);
+      return node.metrics?.tcpingMs != null && isUdpOnlyProtocol(node.protocol)
         ? { ...node, metrics: { ...node.metrics, tcpingMs: null } }
-        : node),
+        : node;
+    }),
     groups: raw.groups,
     rules: raw.rules,
     activeNodeId: raw.activeNodeId,

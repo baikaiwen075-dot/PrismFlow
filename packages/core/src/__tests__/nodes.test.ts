@@ -60,6 +60,13 @@ describe('deduplicateNodes', () => {
     expect(deduplicateNodes([earlier, later])).toEqual([later]);
   });
 
+  it('matches disabled options to omitted ones but keeps genuinely obfuscated nodes distinct', () => {
+    const plain: ProxyNode = { ...node('plain'), protocol: 'hysteria2', password: 'mock', tls: { enabled: true } };
+    const legacy = { ...plain, obfs: ' NONE ', obfsPassword: 'unused', tls: { enabled: true, fingerprint: 'none' } };
+    const obfuscated = { ...plain, id: 'obfuscated', obfs: 'salamander', obfsPassword: 'mock-obfs' };
+    expect(deduplicateNodes([legacy, plain, obfuscated])).toEqual([plain, obfuscated]);
+  });
+
   it('deduplicates equivalent WebSocket host fields and headers', () => {
     const share = node('share', { transport: { type: 'ws', host: 'front.example.com' } });
     const subscription = node('subscription', {
@@ -144,6 +151,23 @@ describe('UDP-only node metrics', () => {
 });
 
 describe('core defaults', () => {
+  it.each(['none', ' NONE ', 'None', '', '  '])('cleans saved disabled modes "%s" on load without losing node data', (mode) => {
+    const tls = { enabled: true, serverName: 'sni.example.com', alpn: ['h3'], insecure: true };
+    const plain: ProxyNode = { ...node('plain'), protocol: 'hysteria2', password: 'none', tls, metrics: { realDelayMs: 50 } };
+    const valid = { ...plain, id: 'valid', obfs: 'salamander', obfsPassword: ' CaseSensitive ' };
+    const legacy = { ...plain, obfs: mode, obfsPassword: 'unused', tls: { ...tls, fingerprint: mode } };
+    const ss: ProxyNode = { ...node('ss'), protocol: 'shadowsocks', method: 'none', password: '' };
+    const saved = {
+      ...createInitialState(), activeNodeId: plain.id,
+      nodes: [legacy, valid, node('vless', { flow: mode, encryption: ' NONE ' }), { ...ss, plugin: mode, pluginOpts: 'unused' }],
+    };
+    const loaded = normalizePersistedState(saved);
+    expect(loaded.activeNodeId).toBe(plain.id);
+    expect(loaded.nodes).toEqual([plain, valid, node('vless', { encryption: 'none' }), ss]);
+    expect(legacy).toMatchObject({ obfs: mode, obfsPassword: 'unused', tls: { fingerprint: mode } });
+    expect(normalizePersistedState(loaded)).toEqual(loaded);
+  });
+
   it('defaults ipv6Enabled to false and preserves explicit boolean values', () => {
     expect(createInitialState().settings.ipv6Enabled).toBe(false);
     const load = (ipv6Enabled: unknown) =>

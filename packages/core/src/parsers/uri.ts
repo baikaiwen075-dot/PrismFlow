@@ -1,4 +1,5 @@
 import type { ProxyNode } from '../types.js';
+import { normalizeNodeOptions } from '../utils/node-options.js';
 import { decodeBase64, nodeFields, normalizeEndpoint } from './shared.js';
 import {
   commaList, numberField, parseAuthority, queryValue, readFlag, readTls, readTransport, ShareLinkError, splitOnce,
@@ -251,7 +252,7 @@ function readUri(raw: string, groupId?: string): { node: ProxyNode } | { node: n
   if (!schemes.has(scheme)) return { node: null, reason: 'Unsupported proxy protocol' };
   try {
     const node = parseShareLink(uri, scheme, match[2], groupId);
-    return node ? { node } : { node: null, reason: 'Invalid or incomplete proxy settings' };
+    return node ? { node: normalizeNodeOptions(node) } : { node: null, reason: 'Invalid or incomplete proxy settings' };
   } catch (error) {
     return { node: null, reason: error instanceof ShareLinkError ? error.message : 'Invalid or unsupported share link settings' };
   }

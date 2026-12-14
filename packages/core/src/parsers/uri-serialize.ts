@@ -1,4 +1,5 @@
 import type { ProxyNode, TlsSettings, TransportSettings } from '../types.js';
+import { normalizeNodeOptions } from '../utils/node-options.js';
 import { encodeBase64, formatHost } from './shared.js';
 
 function writeFields(query: URLSearchParams, fields: Record<string, string | number | boolean | undefined>): void {
@@ -35,7 +36,8 @@ function uriFor(node: ProxyNode, scheme: string, auth: string, query: URLSearchP
   return `${scheme}://${credentials}${formatHost(node.server)}:${node.port}${suffix}#${encodeURIComponent(node.name)}`;
 }
 
-export function serializeProxyUri(node: ProxyNode): string {
+export function serializeProxyUri(input: ProxyNode): string {
+  const node = normalizeNodeOptions(input);
   const query = new URLSearchParams();
   switch (node.protocol) {
     case 'vless':

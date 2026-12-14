@@ -8,6 +8,7 @@ import { createDefaultScenarioRules, createDefaultSettings, createInitialState, 
 import {
   buildOutboundFromNode, buildProbeBatchConfig, buildSingBoxConfig, SingBoxAdapter,
 } from '../singbox/compiler.js';
+import { isUsableSecondaryNode } from '../singbox/outbound.js';
 import type { AppSettings, ProxyNode, RoutingRule, ScenarioRule, SingBoxConfigOptions } from '../types.js';
 
 const base = {
@@ -17,6 +18,10 @@ const base = {
 const uuid = '00000000-0000-4000-8000-000000000001';
 const proxy: Extract<ProxyNode, { protocol: 'vless' }> = { ...base, protocol: 'vless', uuid };
 const hysteria2: ProxyNode = { ...base, protocol: 'hysteria2', password: 'mock-hy2' };
+const plainHysteria2 = {
+  ...hysteria2, obfs: 'none',
+  tls: { enabled: true, serverName: 'sni.example.com', insecure: true, alpn: ['h3'] },
+};
 const tuic: ProxyNode = { ...base, protocol: 'tuic', uuid, password: 'mock-tuic' };
 const wireguard: Extract<ProxyNode, { protocol: 'wireguard' }> = {
   ...base, protocol: 'wireguard', server: '192.0.2.7', port: 51820,
@@ -226,6 +231,9 @@ const hasSingBox114 = singBox && existsSync(singBox) && /^sing-box version 1\.14
 it.skipIf(!configuredSingBox && !hasSingBox114).each([
   ['Windows Hysteria2 and DoH without TUN', () => windowsHysteriaConfig(false)],
   ['Windows Hysteria2 and DoH with TUN', () => windowsHysteriaConfig(true)],
+  ['Hysteria2 with obfs=none and h3', () => buildSingBoxConfig(configOptions({}, {
+    node: plainHysteria2, schema: 'modern', platform: 'windows',
+  }))],
   ['multi-node routing', () => buildSingBoxConfig(multiNodeOptions())],
   ['all nine live protocols', () => buildSingBoxConfig(allProtocolOptions())],
   ['all nine probe protocols', () => {
@@ -249,6 +257,62 @@ it.skipIf(!configuredSingBox && !hasSingBox114).each([
     rmSync(directory, { recursive: true, force: true });
   }
 }, 10_000);
+
+describe.each(['1.11', 'modern'] as const)('raw node options (%s)', (schema) => {
+  it.each([
+    ['none', undefined, undefined],
+    [' NoNE ', 'stale', undefined],
+    ['  ', 'stale', undefined],
+    ['Salamander', 'mock-obfs', { type: 'salamander', password: 'mock-obfs' }],
+  ] as const)('normalizes Hysteria2 obfs "%s" for secondary, probe and live use', (obfs, obfsPassword, expected) => {
+    const node = { ...plainHysteria2, obfs, obfsPassword };
+    expect(isUsableSecondaryNode(node, schema)).toBe(true);
+    const outbound = buildOutboundFromNode(node, 'proxy', undefined, schema);
+    expect(outbound.tls).toEqual({ enabled: true, server_name: 'sni.example.com', insecure: true, alpn: ['h3'] });
+    if (expected) expect(outbound.obfs).toEqual(expected);
+    else expect(outbound).not.toHaveProperty('obfs');
+
+    const probe = buildProbeBatchConfig({ nodes: [node], startPort: 25000, schema });
+    expect(probe.skipped).toBeUndefined();
+    expect(probe.portMap).toEqual([{ nodeId: node.id, port: 25000, tag: 'probe-node-1' }]);
+    expect(probe.config).toHaveProperty('outbounds.0', { ...outbound, tag: 'probe-node-1' });
+    const live = buildSingBoxConfig(configOptions({
+      hysteria2DefaultUpMbps: 0, hysteria2DefaultDownMbps: 0,
+    }, { node, schema }));
+    expect(live).toHaveProperty('outbounds.0', outbound);
+  });
+
+  it.each([
+    { ...hysteria2, obfs: 'unsupported', obfsPassword: 'mock-obfs' },
+    { ...proxy, flow: 'unsupported' },
+  ])('rejects unsupported $protocol options and skips the probe', (node) => {
+    expect(isUsableSecondaryNode(node, schema)).toBe(false);
+    expect(() => buildOutboundFromNode(node, 'proxy', undefined, schema)).toThrow(/obfs|flow/i);
+    expect(() => buildSingBoxConfig(configOptions({}, { node, schema }))).toThrow(/obfs|flow/i);
+    const probe = buildProbeBatchConfig({ nodes: [node], startPort: 25000, schema });
+    expect(probe.portMap).toEqual([]);
+    expect(probe.skipped).toMatchObject([{ nodeId: node.id }]);
+  });
+
+  it('omits disabled VLESS, TLS and plugin options while keeping the Shadowsocks none cipher', () => {
+    const vless = { ...proxy, flow: ' None ', encryption: 'NONE', tls: { enabled: true, fingerprint: ' NONE ' } };
+    expect(isUsableSecondaryNode(vless, schema)).toBe(true);
+    const outbound = buildOutboundFromNode(vless, 'proxy', undefined, schema);
+    expect(outbound).not.toHaveProperty('flow');
+    expect(outbound.tls).toEqual({ enabled: true });
+    const reality = { ...vless, tls: { ...vless.tls, reality: { publicKey: 'test-key' } } };
+    expect(buildOutboundFromNode(reality, 'proxy', undefined, schema).tls).toMatchObject({
+      utls: { enabled: true, fingerprint: 'chrome' },
+    });
+
+    const ss: ProxyNode = { ...base, protocol: 'shadowsocks', method: 'none', password: '', plugin: ' NONE ', pluginOpts: 'stale' };
+    expect(isUsableSecondaryNode(ss, schema)).toBe(true);
+    const shadowsocks = buildOutboundFromNode(ss, 'proxy', undefined, schema);
+    expect(shadowsocks.method).toBe('none');
+    expect(shadowsocks).not.toHaveProperty('plugin');
+    expect(shadowsocks).not.toHaveProperty('plugin_opts');
+  });
+});
 
 describe('buildOutboundFromNode', () => {
   const cases: Array<[ProxyNode, Record<string, unknown>]> = [

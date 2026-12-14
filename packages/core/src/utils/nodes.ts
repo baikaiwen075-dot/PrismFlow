@@ -1,4 +1,5 @@
 import type { NodeMetrics, ProxyNode, ProxyProtocol, TlsSettings, TransportSettings } from '../types.js';
+import { normalizeNodeOptions } from './node-options.js';
 
 export interface NodeFilterOptions {
   groupId?: string;
@@ -87,7 +88,8 @@ function compareDuplicate(left: ProxyNode, right: ProxyNode): number {
 
 export function deduplicateNodes(nodes: readonly ProxyNode[]): ProxyNode[] {
   const unique = new Map<string, ProxyNode>();
-  for (const node of nodes) {
+  for (const input of nodes) {
+    const node = normalizeNodeOptions(input);
     const key = JSON.stringify([
       node.protocol,
       node.server.replace(/^\[(.*)\]$/, '$1').toLowerCase(),

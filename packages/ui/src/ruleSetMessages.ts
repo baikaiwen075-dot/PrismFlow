@@ -1,5 +1,6 @@
 export const ruleSetMessages = {
   blockWebRtcStun: ['防 WebRTC 泄露', 'Prevent WebRTC leaks'],
+  blockQuic: ['阻断代理 QUIC (HTTP/3)', 'Block proxied QUIC (HTTP/3)'],
   scenarioGoogle: ['Google 服务（搜索 / 账号登录）', 'Google services (Search / Sign-in)'],
   scenarioTelegram: ['Telegram', 'Telegram'],
   ruleSetManager: ['规则集与资源管理', 'Rule sets and resources'],

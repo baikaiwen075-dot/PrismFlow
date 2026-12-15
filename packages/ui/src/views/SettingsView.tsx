@@ -154,7 +154,7 @@ export function SettingsView() {
         {android && <Panel title={t('androidTunSettings')}>
           <div className="form-grid">
             {select('tunStack', [['mixed', 'mixed'], ['gvisor', 'literal'], ['system', 'system']])}
-            {numeric('androidTunMtu', settings.androidTunMtu ?? 1500, 65535, 'androidTunMtu', 576)}
+            {numeric('androidTunMtu', settings.androidTunMtu ?? 1400, 65535, 'androidTunMtu', 576)}
           </div>
           <p className="muted settings-note">{t('androidTunMtuHint')}</p>
         </Panel>}

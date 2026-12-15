@@ -5,11 +5,18 @@ import { geoRuleSetKey, resolveRuleSetSourceUrl } from './utils/semver.js';
 
 export const MANUAL_GROUP_ID = 'manual';
 export const DEFAULT_UPDATE_REPO = 'baikaiwen075-dot/PrismFlow';
-export const CURRENT_ROUTING_PRESET_VERSION = 1;
+export const CURRENT_ROUTING_PRESET_VERSION = 2;
 export const DEFAULT_AD_RULE_SET_URL = 'https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs';
 const LEGACY_SPEED_TEST_URL = 'https://speed.cloudflare.com/__down?bytes=10485760';
 
 // Shared by traffic and DNS rules, independent of the remote China rule-set cache.
+export const GOOGLE_PROXY_DOMAINS = Object.freeze([
+  'googleapis.cn', 'gstatic.cn', 'google.cn', 'g.cn', 'xn--ngstr-lra8j.com',
+  'dl.google.com', 'dl-ssl.google.com', 'googlezip.net', 'pki.goog',
+  'gvt1.com', 'gvt2.com', 'gvt3.com', 'ggpht.com', 'googleusercontent.com',
+  'googleapis.com', 'gstatic.com', 'play.google.com', 'android.clients.google.com', '1e100.net',
+]);
+
 export const CHINA_DIRECT_FALLBACK_DOMAINS = Object.freeze([
   '.cn',
   'douyin.com', 'douyincdn.com', 'douyinpic.com', 'douyinvod.com', 'douyinliving.com', 'douyinstatic.com',
@@ -67,6 +74,7 @@ export function createDefaultSettings(): AppSettings {
     bypassChina: true,
     blockAds: false,
     blockWebRtcStun: true,
+    blockQuic: true,
     ruleSetSource: 'sagernet',
     ruleSetUpdateInterval: '1d',
     ruleSetUrlTestInterval: '3m',
@@ -74,7 +82,7 @@ export function createDefaultSettings(): AppSettings {
     tunEnabled: false,
     tunStack: 'mixed',
     tunMtu: 9000,
-    androidTunMtu: 1500,
+    androidTunMtu: 1400,
     ipv6Enabled: false,
     hysteria2DefaultUpMbps: 100,
     hysteria2DefaultDownMbps: 100,
@@ -266,6 +274,7 @@ export function normalizePersistedState(raw: unknown): PersistedState {
   const legacySpeedTestUrl = settings.speedTestUrl === LEGACY_SPEED_TEST_URL;
   const presetVersion = typeof raw.routingPresetVersion === 'number' && Number.isInteger(raw.routingPresetVersion)
     ? raw.routingPresetVersion : 0;
+  const parsedAndroidMtu = readIntegerInRange(settings.androidTunMtu, 576, 65535);
   const { password, lastSyncedAt, ...webdavSync } = isRecord(settings.webdavSync) ? settings.webdavSync : {};
   const cleanedAdRuleSetUrls = sanitizeAdRuleSetUrls(settings.adRuleSetUrls);
   return {
@@ -280,8 +289,9 @@ export function normalizePersistedState(raw: unknown): PersistedState {
     groups: raw.groups,
     rules: raw.rules,
     activeNodeId: raw.activeNodeId,
+    // Only v1 added scenario matchers. Replaying that migration would undo user deletions.
     scenarios: Array.isArray(raw.scenarios)
-      ? (presetVersion >= CURRENT_ROUTING_PRESET_VERSION
+      ? (presetVersion >= 1
         ? raw.scenarios.filter(isScenario)
         : mergeScenarioPresets(raw.scenarios.filter(isScenario), initial.scenarios ?? []))
       : initial.scenarios,
@@ -291,12 +301,14 @@ export function normalizePersistedState(raw: unknown): PersistedState {
       ...(cleanedAdRuleSetUrls !== undefined ? { adRuleSetUrls: cleanedAdRuleSetUrls } : {}),
       updateRepo: (typeof settings.updateRepo === 'string' && settings.updateRepo.trim()) || DEFAULT_UPDATE_REPO,
       blockWebRtcStun: typeof settings.blockWebRtcStun === 'boolean' ? settings.blockWebRtcStun : true,
+      blockQuic: typeof settings.blockQuic === 'boolean' ? settings.blockQuic : true,
       ruleSetSource: RULE_SET_SOURCES.find(({ id }) => id === settings.ruleSetSource)?.id ?? 'sagernet',
       ruleSetUpdateInterval: settings.ruleSetUpdateInterval === '3d' || settings.ruleSetUpdateInterval === '7d'
         ? settings.ruleSetUpdateInterval : '1d',
       customDelayTestUrls: normalizeProbeUrls(settings.customDelayTestUrls),
       customSpeedTestUrls: normalizeProbeUrls(settings.customSpeedTestUrls),
-      androidTunMtu: readIntegerInRange(settings.androidTunMtu, 576, 65535) ?? initial.settings.androidTunMtu,
+      androidTunMtu: (presetVersion < 2 && parsedAndroidMtu === 1500
+        ? initial.settings.androidTunMtu : parsedAndroidMtu) ?? initial.settings.androidTunMtu,
       ipv6Enabled: typeof settings.ipv6Enabled === 'boolean' ? settings.ipv6Enabled : false,
       hysteria2DefaultUpMbps: readIntegerInRange(settings.hysteria2DefaultUpMbps, 0) ?? initial.settings.hysteria2DefaultUpMbps,
       hysteria2DefaultDownMbps: readIntegerInRange(settings.hysteria2DefaultDownMbps, 0) ?? initial.settings.hysteria2DefaultDownMbps,

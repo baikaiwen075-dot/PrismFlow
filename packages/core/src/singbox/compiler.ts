@@ -2,7 +2,7 @@ import type {
   CoreEngineAdapter, ProbeBatchConfigOptions, ProbeBatchConfigResult, RoutingRule,
   ProxyNode, RouteTarget, SingBoxConfigOptions,
 } from '../types.js';
-import { CHINA_DIRECT_FALLBACK_DOMAINS } from '../defaults.js';
+import { CHINA_DIRECT_FALLBACK_DOMAINS, GOOGLE_PROXY_DOMAINS } from '../defaults.js';
 import { applyRuleSetMirror, geoRuleSetKey, isValidRuleSetUrl, resolveRuleSetSourceUrl } from '../utils/semver.js';
 import { buildDnsConfig, directDnsResolver, LAN_DOMAINS } from './dns.js';
 import { buildOutboundFromNode, buildWireGuardEndpoint, isUsableSecondaryNode } from './outbound.js';
@@ -36,14 +36,12 @@ function isPort(port: number): boolean {
   return Number.isInteger(port) && port >= 1 && port <= 65535;
 }
 
-function compileRule(
+function compileRuleMatch(
   rule: RoutingRule,
-  modern: boolean,
   platform: SingBoxConfigOptions['platform'],
 ): Record<string, unknown> | undefined {
   const values = [...new Set(rule.values.map((value) => value.trim()).filter(Boolean))];
   if (!values.length) return undefined;
-  const action = rule.action === 'block' ? block(modern) : routeTo(rule.action);
   if (rule.matchType === 'port') {
     const ports = values.filter((value) => /^\d+$/.test(value)).map(Number).filter(isPort);
     const ranges = values.flatMap((value) => {
@@ -54,10 +52,10 @@ function compileRule(
       return isPort(start) && isPort(end) && start <= end ? [`${start}:${end}`] : [];
     });
     if (!ports.length && !ranges.length) return undefined;
-    return { ...(ports.length ? { port: ports } : {}), ...(ranges.length ? { port_range: ranges } : {}), ...action };
+    return { ...(ports.length ? { port: ports } : {}), ...(ranges.length ? { port_range: ranges } : {}) };
   }
   const field = rule.matchType === 'process_name' && platform === 'android' ? 'package_name' : rule.matchType;
-  return { [field]: values, ...action };
+  return { [field]: values };
 }
 
 function createRouteTargets(
@@ -172,8 +170,21 @@ function buildRouting(
       { network: 'udp', port: [3478, 5349, 19302], ...block(modern) },
     );
   }
+  const shouldBlockQuic = settings.routingMode !== 'direct' && settings.blockQuic !== false;
+  const splitDnsRules: Array<Record<string, unknown>> = [];
+  const isGeosite = (source: URL) => geoRuleSetKey(source.pathname)?.startsWith('geosite-') === true;
+  function addRoute(match: Record<string, unknown>, action: Record<string, unknown>, type: RouteTarget['type']) {
+    // First match wins. Only reject inner QUIC immediately before a proxied route.
+    if (shouldBlockQuic && type !== 'direct' && type !== 'block') {
+      routeRules.push({ ...match, protocol: 'quic', ...block(modern) });
+    }
+    routeRules.push({ ...match, ...action });
+    if (settings.bypassChina && type !== 'block' &&
+        ('domain' in match || 'domain_suffix' in match || 'domain_keyword' in match)) {
+      splitDnsRules.push({ ...match, action: 'route', server: type === 'direct' ? 'dns-direct' : 'dns-remote' });
+    }
+  }
   let chinaDnsTags: string[] = [];
-  const aiDomains = new Set<string>();
   const ruleSets = new Map<string, Record<string, unknown> & { tag: string }>();
   function tagsFor(urls: unknown, match?: (source: URL) => boolean): string[] {
     const tags = new Set<string>();
@@ -202,13 +213,15 @@ function buildRouting(
   if (settings.routingMode === 'rule') {
     const enabledRules = rules.filter((rule) => rule.enabled).sort((a, b) => a.priority - b.priority);
     for (const rule of enabledRules) {
-      const compiled = compileRule(rule, modern, platform);
-      if (!compiled) continue;
+      const match = compileRuleMatch(rule, platform);
+      if (!match) continue;
       if (rule.action === 'proxy') {
         const nodeTag = rule.targetNodeId ? targets.nodeTag(rule.targetNodeId) : undefined;
-        compiled.outbound = nodeTag ?? (rule.targetGroupId ? targets.groupTag(rule.targetGroupId) : undefined) ?? 'proxy';
+        const outbound = nodeTag ?? (rule.targetGroupId ? targets.groupTag(rule.targetGroupId) : undefined) ?? 'proxy';
+        addRoute(match, routeTo(outbound), rule.action);
+      } else {
+        addRoute(match, rule.action === 'block' ? block(modern) : routeTo('direct'), rule.action);
       }
-      routeRules.push(compiled);
     }
   }
   if (settings.bypassLan && settings.routingMode !== 'direct') {
@@ -216,19 +229,29 @@ function buildRouting(
   }
   if (settings.routingMode === 'rule') {
     if (settings.blockAds) addPreset(settings.adRuleSetUrls ?? AD_RULE_SETS, block(modern));
-    for (const scenario of scenarios.filter((item) => item.enabled).sort((a, b) => a.priority - b.priority)) {
+    const enabledScenarios = scenarios.filter((item) => item.enabled).sort((a, b) => a.priority - b.priority);
+    for (const scenario of enabledScenarios) {
       const tags = tagsFor(scenario.ruleSetUrls);
       const domains = [...new Set(scenario.extraDomainSuffixes?.map((domain) => domain.trim()).filter(Boolean))];
       if (!tags.length && !domains.length) continue;
-      if (scenario.presetKey === 'ai') domains.forEach((domain) => aiDomains.add(domain));
       const action = targets.scenarioAction(scenario.target);
-      if (tags.length) routeRules.push({ rule_set: tags, ...action });
-      if (domains.length) routeRules.push({ domain_suffix: domains, ...action });
+      const { type } = scenario.target;
+      if (tags.length) addRoute({ rule_set: tags }, action, type);
+      if (settings.bypassChina && type !== 'block') {
+        // A scenario can mix geosite and geoip sets. Only domain sets can match a DNS question.
+        const scenarioDnsTags = tagsFor(scenario.ruleSetUrls, isGeosite);
+        const server = type === 'direct' ? 'dns-direct' : 'dns-remote';
+        if (scenarioDnsTags.length) splitDnsRules.push({ rule_set: scenarioDnsTags, action: 'route', server });
+      }
+      if (domains.length) addRoute({ domain_suffix: domains }, action, type);
     }
     if (settings.bypassChina) {
+      // Keep Play downloads on the same exit as Google services, even for .cn mirrors.
+      const googleScenario = enabledScenarios.find((item) => item.presetKey === 'google');
+      const googleAction = googleScenario ? targets.scenarioAction(googleScenario.target) : routeTo('proxy');
+      addRoute({ domain_suffix: GOOGLE_PROXY_DOMAINS }, googleAction, googleScenario?.target.type ?? 'proxy');
       routeRules.push({ domain_suffix: CHINA_DIRECT_FALLBACK_DOMAINS, ...routeTo('direct') });
       const urls = settings.chinaRuleSetUrls ?? CHINA_RULE_SETS;
-      const isGeosite = (source: URL) => geoRuleSetKey(source.pathname)?.startsWith('geosite-') === true;
       const domainTags = tagsFor(urls, isGeosite);
       const otherTags = tagsFor(urls, (source) => !isGeosite(source));
       for (const tags of [domainTags, otherTags]) {
@@ -237,6 +260,7 @@ function buildRouting(
       chinaDnsTags = tagsFor(urls, (source) => geoRuleSetKey(source.pathname) === 'geosite-cn');
     }
   }
+  if (shouldBlockQuic) routeRules.push({ protocol: 'quic', ...block(modern) });
   // Windows mixed-only connections also need interface changes to refresh long-lived sockets.
   const autoDetect = platform === 'windows' || (settings.tunEnabled && platform !== 'android');
   const route = {
@@ -246,7 +270,7 @@ function buildRouting(
     ...(autoDetect ? { auto_detect_interface: true } : {}),
     ...(modern ? { default_domain_resolver: directDnsResolver(settings.ipv6Enabled === true) } : {}),
   };
-  return { route, chinaDnsTags, aiDomains: [...aiDomains] };
+  return { route, chinaDnsTags, splitDnsRules };
 }
 
 /** Defaults to the 1.11 schema. Select modern for 1.13+ cores. */
@@ -261,7 +285,7 @@ export function buildSingBoxConfig(options: SingBoxConfigOptions): Record<string
       type: 'tun',
       tag: TUN_TAG,
       address: ipv6Enabled ? ['172.19.0.1/30', 'fdfe:dcba:9876::1/126'] : ['172.19.0.1/30'],
-      mtu: platform === 'android' ? settings.androidTunMtu ?? 1500 : settings.tunMtu,
+      mtu: platform === 'android' ? settings.androidTunMtu ?? 1400 : settings.tunMtu,
       stack: settings.tunStack,
       auto_route: true,
       ...(platform === 'android'
@@ -275,10 +299,10 @@ export function buildSingBoxConfig(options: SingBoxConfigOptions): Record<string
   outbounds.push({ type: 'direct', tag: 'direct' });
   if (!modern) outbounds.push({ type: 'block', tag: 'block' }, { type: 'dns', tag: 'dns-out' });
   const { routingMode } = settings;
-  const { route, chinaDnsTags, aiDomains } = buildRouting(options, targets);
+  const { route, chinaDnsTags, splitDnsRules } = buildRouting(options, targets);
   return {
     log: { level: 'info', timestamp: true },
-    dns: buildDnsConfig(options, chinaDnsTags, aiDomains),
+    dns: buildDnsConfig(options, chinaDnsTags, splitDnsRules),
     inbounds,
     outbounds,
     ...(endpoints.length ? { endpoints } : {}),

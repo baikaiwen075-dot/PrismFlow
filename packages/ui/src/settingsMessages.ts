@@ -44,7 +44,7 @@ export const settingsMessages = {
   protocolSpeedHint: ['未指定带宽的 Hysteria2 节点自动启用 Brutal 加速（填 0 切回 BBR）；同时自动启用 TUIC BBR 与 VLESS/VMess XUDP。', 'Hysteria2 nodes without explicit bandwidth use Brutal by default (set 0 for BBR). TUIC BBR and VLESS/VMess XUDP are enabled automatically.'],
   androidTunSettings: ['Android VPN TUN', 'Android VPN TUN'],
   androidTunMtu: ['Android TUN MTU', 'Android TUN MTU'],
-  androidTunMtuHint: ['5G 移动网络推荐 1500 防分片降速；高吞吐 Wi-Fi 可选 9000。', '1500 is recommended on 5G cellular to avoid fragmentation; 9000 can increase Wi-Fi throughput.'],
+  androidTunMtuHint: ['5G 移动网络推荐 1400 防分片与断流；高吞吐 Wi-Fi 可选 1500 或 9000。', '1400 is recommended on 5G cellular to prevent fragmentation stalls; 1500 or 9000 suits high-throughput Wi-Fi.'],
   androidTunActive: ['已启用 · Android VPN', 'Active · Android VPN'],
   androidTunAuto: ['连接时自动启用', 'Auto-enabled on connect'],
   updateCenter: ['更新中心', 'Update center'],

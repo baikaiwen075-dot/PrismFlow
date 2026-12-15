@@ -165,6 +165,7 @@ export interface AppSettings {
   bypassChina: boolean;
   blockAds: boolean;
   blockWebRtcStun?: boolean;
+  blockQuic?: boolean;
   chinaRuleSetUrls?: string[];
   adRuleSetUrls?: string[];
   ruleSetSource?: 'sagernet' | 'metacubex' | 'jsdelivr';

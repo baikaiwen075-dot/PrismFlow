@@ -63,7 +63,7 @@ function dnsServer(
 export function buildDnsConfig(
   { node, settings, schema }: SingBoxConfigOptions,
   chinaDnsTags: string[],
-  aiDomains: string[],
+  splitDnsRules: Array<Record<string, unknown>>,
 ): Record<string, unknown> {
   const modern = schema === 'modern';
   const directMode = settings.routingMode === 'direct';
@@ -91,7 +91,7 @@ export function buildDnsConfig(
     }
   }
   if (settings.routingMode === 'rule' && settings.bypassChina) {
-    if (aiDomains.length) rules.push({ domain_suffix: aiDomains, action: 'route', server: 'dns-remote' });
+    rules.push(...splitDnsRules);
     rules.push({ domain_suffix: CHINA_DIRECT_FALLBACK_DOMAINS, action: 'route', server: 'dns-direct' });
     if (chinaDnsTags.length) rules.push({ rule_set: chinaDnsTags, action: 'route', server: 'dns-direct' });
   }

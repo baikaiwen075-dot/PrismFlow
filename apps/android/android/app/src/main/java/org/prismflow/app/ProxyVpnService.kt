@@ -167,7 +167,8 @@ class ProxyVpnService : VpnService() {
                     postNotification(false, nodeName, language)
                     val config = session.getString("configJson")
                     perApp = session.getJSONObject("perApp")
-                    core = LibboxAdapter.start(this, config, this)
+                    val effectiveConfig = withInstalledPackages(config)
+                    core = LibboxAdapter.start(this, effectiveConfig, this)
                     check(!stopping && synchronized(tunnelLock) { tunnel != null }) { "A TUN inbound is required" }
                     status = JSONObject().put("running", true).put("pid", Process.myPid())
                         .put("nodeId", session.getString("nodeId")).put("startedAt", System.currentTimeMillis())
@@ -228,6 +229,40 @@ class ProxyVpnService : VpnService() {
             .build()
     }
 
+    @Suppress("DEPRECATION")
+    private fun isPackageInstalled(name: String): Boolean = try {
+        packageManager.getApplicationInfo(name, 0)
+        true
+    } catch (_: PackageManager.NameNotFoundException) {
+        false
+    }
+
+    private fun installedPackages(mode: String): List<String> {
+        val rawPackages = perApp.getJSONArray("packages").strings()
+        val resolved = resolvePerAppPackages(mode, rawPackages, packageName, ::isPackageInstalled)
+        if (mode == "include") {
+            // An empty Android allowlist would route all apps, including PrismFlow.
+            require(resolved.selectedInstalledCount > 0) { "Select at least one installed application" }
+        }
+        return resolved.effectivePackages
+    }
+
+    // libbox resolves package names to UIDs before openTun. Keep the synced selection intact on disk.
+    private fun withInstalledPackages(config: String): String {
+        val mode = perApp.getString("mode")
+        val packages = installedPackages(mode)
+        val effective = JSONObject(config)
+        val inbounds = effective.optJSONArray("inbounds") ?: return config
+        for (i in 0 until inbounds.length()) {
+            val inbound = inbounds.getJSONObject(i)
+            if (inbound.optString("type") != "tun") continue
+            inbound.remove("include_package")
+            inbound.remove("exclude_package")
+            if (packages.isNotEmpty()) inbound.put("${mode}_package", JSONArray(packages))
+        }
+        return effective.toString()
+    }
+
     internal fun openTun(options: Any): Int {
         val builder = Builder().setSession(getString(R.string.app_name)).setMtu(options.call("getMTU") as Int)
         fun prefixes(name: String, apply: (String, Int) -> Unit) {
@@ -247,16 +282,15 @@ class ProxyVpnService : VpnService() {
         }
 
         val mode = perApp.getString("mode")
-        val packages = perApp.getJSONArray("packages").strings().toSet() - packageName
+        val packages = installedPackages(mode)
         if (mode == "include") {
-            val installed = packages.count { name ->
+            val added = packages.count { name ->
                 try { builder.addAllowedApplication(name); true } catch (_: PackageManager.NameNotFoundException) { false }
             }
-            // An empty Android allowlist would route all apps, including PrismFlow.
-            require(installed > 0) { "Select at least one installed application" }
+            require(added > 0) { "Select at least one installed application" }
         } else {
             builder.addDisallowedApplication(packageName)
-            if (mode == "exclude") packages.forEach { name ->
+            packages.forEach { name ->
                 try { builder.addDisallowedApplication(name) } catch (_: PackageManager.NameNotFoundException) { }
             }
         }

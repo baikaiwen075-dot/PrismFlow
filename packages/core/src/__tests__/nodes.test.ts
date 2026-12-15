@@ -204,6 +204,7 @@ describe('core defaults', () => {
       groups: [{ id: MANUAL_GROUP_ID }],
       activeNodeId: null,
       rules: [],
+      routingPresetVersion: 2,
       settings: {
         mixedPort: 10808,
         clashApiPort: 19090,
@@ -211,7 +212,7 @@ describe('core defaults', () => {
         bypassChina: true,
         tunEnabled: false,
         tunMtu: 9000,
-        androidTunMtu: 1500,
+        androidTunMtu: 1400,
         hysteria2DefaultUpMbps: 100,
         hysteria2DefaultDownMbps: 100,
         delayTestTimeoutMs: 5000,
@@ -220,6 +221,7 @@ describe('core defaults', () => {
         speedTestConcurrency: 1,
         speedTestUrl: 'https://speed.cloudflare.com/__down?bytes=52428800',
         blockWebRtcStun: true,
+        blockQuic: true,
         ruleSetSource: 'sagernet',
         ruleSetUpdateInterval: '1d',
         language: 'zh-CN',
@@ -235,16 +237,18 @@ describe('core defaults', () => {
   it('normalizes new options from older state and filters malformed probe URLs', () => {
     const state = createInitialState();
     const load = (settings: unknown) => normalizePersistedState({ ...state, settings }).settings;
-    for (const settings of [{}, { blockWebRtcStun: 0, ruleSetSource: 'unknown', ruleSetUpdateInterval: '0d' }]) {
-      expect(load(settings)).toMatchObject({ blockWebRtcStun: true, ruleSetSource: 'sagernet', ruleSetUpdateInterval: '1d' });
+    for (const settings of [{}, { blockWebRtcStun: 0, blockQuic: 'false', ruleSetSource: 'unknown', ruleSetUpdateInterval: '0d' }]) {
+      expect(load(settings)).toMatchObject({
+        blockWebRtcStun: true, blockQuic: true, ruleSetSource: 'sagernet', ruleSetUpdateInterval: '1d',
+      });
     }
     expect(load({
-      blockWebRtcStun: false, ruleSetSource: 'jsdelivr', ruleSetUpdateInterval: '7d',
+      blockWebRtcStun: false, blockQuic: false, ruleSetSource: 'jsdelivr', ruleSetUpdateInterval: '7d',
       customDelayTestUrls: [null, 123, ' ', ' https://example.com/test ', 'ftp://example.com/file'],
       customSpeedTestUrls: ['http://example.com/file', 'https://fixture:secret@example.com/file', 'broken'],
       webdavSync: { password: 'synthetic', lastSyncedAt: 105 },
     })).toMatchObject({
-      blockWebRtcStun: false, ruleSetSource: 'jsdelivr', ruleSetUpdateInterval: '7d',
+      blockWebRtcStun: false, blockQuic: false, ruleSetSource: 'jsdelivr', ruleSetUpdateInterval: '7d',
       customDelayTestUrls: ['https://example.com/test'], customSpeedTestUrls: ['http://example.com/file'],
       webdavSync: { password: 'synthetic', lastSyncedAt: 105 },
     });
@@ -256,13 +260,28 @@ describe('core defaults', () => {
     const load = (settings: unknown) => normalizePersistedState({ ...state, settings }).settings;
     for (const invalid of [undefined, null, '1200', -1, 1500.5, NaN, Infinity]) {
       expect(load({ hysteria2DefaultUpMbps: invalid, hysteria2DefaultDownMbps: invalid, androidTunMtu: invalid }))
-        .toMatchObject({ hysteria2DefaultUpMbps: 100, hysteria2DefaultDownMbps: 100, androidTunMtu: 1500 });
+        .toMatchObject({ hysteria2DefaultUpMbps: 100, hysteria2DefaultDownMbps: 100, androidTunMtu: 1400 });
     }
-    for (const invalid of [575, 65536]) expect(load({ androidTunMtu: invalid }).androidTunMtu).toBe(1500);
+    for (const invalid of [575, 65536]) expect(load({ androidTunMtu: invalid }).androidTunMtu).toBe(1400);
     for (const androidTunMtu of [576, 65535]) {
       const settings = { androidTunMtu, hysteria2DefaultUpMbps: 0, hysteria2DefaultDownMbps: 150, bypassChina: false };
       expect(load(settings)).toMatchObject(settings);
     }
+  });
+
+  it.each([undefined, 0, 1, 2, 3])('migrates only the old Android MTU default for preset version %s', (routingPresetVersion) => {
+    const load = (androidTunMtu: number) =>
+      normalizePersistedState({ ...createInitialState(), routingPresetVersion, settings: { androidTunMtu } });
+    expect(load(1500).settings.androidTunMtu).toBe((routingPresetVersion ?? 0) < 2 ? 1400 : 1500);
+    for (const mtu of [1280, 9000]) expect(load(mtu).settings.androidTunMtu).toBe(mtu);
+  });
+
+  it('upgrades v1 once without restoring removed scenarios or resetting a later MTU override', () => {
+    const saved = { ...createInitialState(), routingPresetVersion: 1, scenarios: [], settings: { androidTunMtu: 1500 } };
+    const migrated = normalizePersistedState(saved);
+    expect(migrated).toMatchObject({ routingPresetVersion: 2, scenarios: [], settings: { androidTunMtu: 1400 } });
+    migrated.settings.androidTunMtu = 1500;
+    expect(normalizePersistedState(migrated)).toEqual(migrated);
   });
 
   it('migrates the old 10 MB preset and its default concurrency while preserving custom selections', () => {

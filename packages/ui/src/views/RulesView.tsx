@@ -99,6 +99,8 @@ export function RulesView() {
         disabled={busy} onChange={(value) => void changeSettings({ [key]: value })} />)}
       <Switch label={t('blockWebRtcStun')} checked={state.settings.blockWebRtcStun !== false} disabled={busy}
         onChange={(blockWebRtcStun) => void changeSettings({ blockWebRtcStun })} />
+      <Switch label={t('blockQuic')} checked={state.settings.blockQuic !== false} disabled={busy}
+        onChange={(blockQuic) => void changeSettings({ blockQuic })} />
     </div>
       {platform === 'windows' && state.settings.blockWebRtcStun !== false && !state.settings.tunEnabled &&
         <p className="muted settings-note">{t('stunTunHint')}</p>}

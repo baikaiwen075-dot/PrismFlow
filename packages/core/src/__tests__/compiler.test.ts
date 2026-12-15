@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { CHINA_DIRECT_FALLBACK_DOMAINS } from '../index.js';
+import { CHINA_DIRECT_FALLBACK_DOMAINS, GOOGLE_PROXY_DOMAINS } from '../index.js';
 import { createDefaultScenarioRules, createDefaultSettings, createInitialState, normalizePersistedState } from '../defaults.js';
 import {
   buildOutboundFromNode, buildProbeBatchConfig, buildSingBoxConfig, SingBoxAdapter,
@@ -71,8 +71,14 @@ function multiNodeOptions(): SingBoxConfigOptions {
 
 const fallbackRoute = { domain_suffix: CHINA_DIRECT_FALLBACK_DOMAINS, action: 'route', outbound: 'direct' };
 const fallbackDns = { domain_suffix: CHINA_DIRECT_FALLBACK_DOMAINS, action: 'route', server: 'dns-direct' };
+const googleRoute = { domain_suffix: GOOGLE_PROXY_DOMAINS, action: 'route', outbound: 'proxy' };
+const googleDns = { domain_suffix: GOOGLE_PROXY_DOMAINS, action: 'route', server: 'dns-remote' };
+const legacyQuic = { protocol: 'quic', action: 'route', outbound: 'block' };
+const modernQuic = { protocol: 'quic', action: 'reject' };
 
 describe.each(['1.11', 'modern'] as const)('built-in China routing (%s)', (schema) => {
+  const quic = schema === 'modern' ? modernQuic : legacyQuic;
+
   it('keeps custom, LAN, ad and scenario routes first, with no China rule-set required', () => {
     const config = buildSingBoxConfig(configOptions({
       bypassChina: true, chinaRuleSetUrls: [], blockAds: true, fakeIpEnabled: true,
@@ -85,17 +91,24 @@ describe.each(['1.11', 'modern'] as const)('built-in China routing (%s)', (schem
     expect(CHINA_DIRECT_FALLBACK_DOMAINS).toEqual(expect.arrayContaining([
       '.cn', 'douyin.com', 'douyinvod.com', 'weixin.qq.com', 'alipay.com', 'miui.com', 'huawei.com', 'bilibili.com',
     ]));
-    expect(route.rules.slice(-6)).toEqual([
+    expect(route.rules.slice(-11)).toEqual([
+      { domain: ['custom.example.cn'], ...quic },
       { domain: ['custom.example.cn'], action: 'route', outbound: 'proxy' },
       expect.objectContaining({ domain: ['localhost'], outbound: 'direct' }),
       { ip_is_private: true, action: 'route', outbound: 'direct' },
       { rule_set: [route.rule_set[0].tag], ...(schema === 'modern' ? { action: 'reject' } : { action: 'route', outbound: 'block' }) },
+      { domain_suffix: ['ai.example.cn'], ...quic },
       { domain_suffix: ['ai.example.cn'], action: 'route', outbound: 'proxy' },
+      { domain_suffix: GOOGLE_PROXY_DOMAINS, ...quic },
+      googleRoute,
       fallbackRoute,
+      quic,
     ]);
     const dns = config.dns as { rules: object[] };
-    expect(dns.rules.slice(-3)).toEqual([
+    expect(dns.rules.slice(-5)).toEqual([
+      { domain: ['custom.example.cn'], action: 'route', server: 'dns-remote' },
       { domain_suffix: ['ai.example.cn'], action: 'route', server: 'dns-remote' },
+      googleDns,
       fallbackDns,
       { query_type: ['A'], action: 'route', server: 'dns-fakeip' },
     ]);
@@ -107,16 +120,22 @@ describe.each(['1.11', 'modern'] as const)('built-in China routing (%s)', (schem
     const config = buildSingBoxConfig(configOptions({ routingMode, bypassChina }, { schema }));
     expect(config.route).not.toHaveProperty('rules', expect.arrayContaining([fallbackRoute]));
     expect(config.dns).not.toHaveProperty('rules', expect.arrayContaining([fallbackDns]));
+    expect(config.route).not.toHaveProperty('rules', expect.arrayContaining([googleRoute]));
+    expect(config.dns).not.toHaveProperty('rules', expect.arrayContaining([googleDns]));
   });
 });
 
 describe('split DNS', () => {
-  it('routes the China geosite to direct DNS after AI domains and keeps the remote DoH default', () => {
+  it('uses mirrored scenario tags and domains before China direct DNS and keeps the remote DoH default', () => {
     const options = multiNodeOptions();
     const config = buildSingBoxConfig(options);
     const route = config.route as { rule_set: Array<{ tag: string; url: string }> };
     const geosite = route.rule_set.find(({ url }) => url.endsWith('/geo/geosite/cn.srs'))!;
     const geoip = route.rule_set.find(({ url }) => url.endsWith('/geo/geoip/cn.srs'))!;
+    const remoteSet = (...names: string[]) => ({
+      rule_set: names.map((name) => route.rule_set.find(({ url }) => url.endsWith(`/geo/geosite/${name}.srs`))!.tag),
+      action: 'route', server: 'dns-remote',
+    });
     expect(config.dns).toMatchObject({
       independent_cache: true,
       strategy: 'ipv4_only',
@@ -127,10 +146,19 @@ describe('split DNS', () => {
       rules: [
         { domain: ['localhost'], domain_suffix: ['.localhost', '.local', '.lan', '.home.arpa'], action: 'route', server: 'dns-local' },
         { query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' },
+        remoteSet('openai', 'anthropic', 'google-gemini'),
         {
           domain_suffix: options.scenarios!.find(({ presetKey }) => presetKey === 'ai')!.extraDomainSuffixes,
           action: 'route', server: 'dns-remote',
         },
+        remoteSet('youtube'),
+        remoteSet('github'),
+        {
+          domain_suffix: options.scenarios!.find(({ presetKey }) => presetKey === 'github')!.extraDomainSuffixes,
+          action: 'route', server: 'dns-remote',
+        },
+        remoteSet('google'),
+        googleDns,
         fallbackDns,
         { rule_set: [geosite.tag], action: 'route', server: 'dns-direct' },
       ],
@@ -154,12 +182,16 @@ describe('split DNS', () => {
       { port: 53, action: 'hijack-dns' },
       { protocol: 'stun', action: 'reject' },
       { network: 'udp', port: [3478, 5349, 19302], action: 'reject' },
+      { domain_suffix: GOOGLE_PROXY_DOMAINS, ...modernQuic },
+      googleRoute,
       fallbackRoute,
       { rule_set: [geosite], action: 'route', outbound: 'direct' },
       { rule_set: [geoip], action: 'route', outbound: 'direct' },
+      modernQuic,
     ]);
     expect(config.dns).toHaveProperty('rules', [
       { query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' },
+      googleDns,
       fallbackDns,
       { rule_set: [geosite], action: 'route', server: 'dns-direct' },
       { query_type: ['A'], action: 'route', server: 'dns-fakeip' },
@@ -482,6 +514,7 @@ describe('buildSingBoxConfig', () => {
           { domain: ['localhost'], domain_suffix: ['.localhost', '.local', '.lan', '.home.arpa'],
             action: 'route', outbound: 'direct' },
           { action: 'route', ip_is_private: true, outbound: 'direct' },
+          legacyQuic,
         ],
       },
       experimental: {
@@ -518,6 +551,7 @@ describe('buildSingBoxConfig', () => {
         { port: 53, action: 'route', outbound: 'dns-out' },
         { protocol: 'stun', action: 'route', outbound: 'block' },
         { network: 'udp', port: [3478, 5349, 19302], action: 'route', outbound: 'block' },
+        { domain_suffix: ['.example.net'], ...legacyQuic },
         { domain_suffix: ['.example.net'], action: 'route', outbound: 'proxy' },
         { domain_keyword: ['track'], action: 'route', outbound: 'block' },
         { port: [443], port_range: ['8000:8002'], action: 'route', outbound: 'direct' },
@@ -525,8 +559,11 @@ describe('buildSingBoxConfig', () => {
         { domain: ['domain.example'], action: 'route', outbound: 'direct' },
         { process_name: ['example.exe'], action: 'route', outbound: 'direct' },
         { rule_set: [ads], action: 'route', outbound: 'block' },
+        { domain_suffix: GOOGLE_PROXY_DOMAINS, ...legacyQuic },
+        googleRoute,
         fallbackRoute,
         { rule_set: [china, geoip], action: 'route', outbound: 'direct' },
+        legacyQuic,
       ],
       rule_set: [
         { type: 'remote', format: 'binary', tag: ads, url: 'https://example.net/ads.srs', download_detour: 'proxy', update_interval: '1d' },
@@ -550,6 +587,7 @@ describe('buildSingBoxConfig', () => {
       ...(routingMode === 'global' ? [
         { protocol: 'stun', action: 'route', outbound: 'block' },
         { network: 'udp', port: [3478, 5349, 19302], action: 'route', outbound: 'block' },
+        legacyQuic,
       ] : []),
     ] });
     expect(config.dns).toHaveProperty('final', dns);
@@ -560,7 +598,7 @@ describe('buildSingBoxConfig', () => {
     const config = buildSingBoxConfig(configOptions({ routingMode, blockWebRtcStun: false, bypassLan: false }, {
       schema: 'modern',
     }));
-    expect(config.route).toHaveProperty('rules', [{ action: 'sniff' }, { port: 53, action: 'hijack-dns' }]);
+    expect(config.route).toHaveProperty('rules', [{ action: 'sniff' }, { port: 53, action: 'hijack-dns' }, modernQuic]);
   });
 
   it.each([
@@ -630,7 +668,7 @@ describe('buildSingBoxConfig', () => {
       rules: [rule('package', { matchType: 'process_name', values: ['net.example.app'] })],
     }));
     expect(config.inbounds).toHaveProperty('1.exclude_package', ['net.example.app']);
-    expect(config.inbounds).toHaveProperty('1.mtu', 1500);
+    expect(config.inbounds).toHaveProperty('1.mtu', 1400);
     expect(config.route).not.toHaveProperty('auto_detect_interface');
     expect(config.route).toHaveProperty('rules.5', {
       package_name: ['net.example.app'], action: 'route', outbound: 'direct',
@@ -638,7 +676,9 @@ describe('buildSingBoxConfig', () => {
   });
 
   it.each([
-    ['android', undefined, 1500],
+    ['android', undefined, 1400],
+    ['android', 1500, 1500],
+    ['android', 9000, 9000],
     ['android', 1420, 1420],
     ['windows', 1420, 9000],
   ] as const)('chooses the TUN MTU for %s with androidTunMtu %s', (platform, androidTunMtu, mtu) => {
@@ -682,6 +722,7 @@ describe('buildSingBoxConfig', () => {
           { domain: ['localhost'], domain_suffix: ['.localhost', '.local', '.lan', '.home.arpa'],
             action: 'route', outbound: 'direct' },
           { ip_is_private: true, action: 'route', outbound: 'direct' },
+          modernQuic,
         ],
       },
     });
@@ -817,8 +858,11 @@ describe('scenario routing', () => {
       { port: 53, action: 'hijack-dns' },
       { protocol: 'stun', action: 'reject' },
       { network: 'udp', port: [3478, 5349, 19302], action: 'reject' },
+      { domain: ['main.example'], ...modernQuic },
       { domain: ['main.example'], action: 'route', outbound: 'proxy' },
+      { domain: ['wg-rule.example'], ...modernQuic },
       { domain: ['wg-rule.example'], action: 'route', outbound: 'node-1' },
+      { domain: ['group-rule.example'], ...modernQuic },
       { domain: ['group-rule.example'], action: 'route', outbound: 'group-manual' },
       { domain: ['localhost'], domain_suffix: ['.localhost', '.local', '.lan', '.home.arpa'],
         action: 'route', outbound: 'direct' },
@@ -826,7 +870,11 @@ describe('scenario routing', () => {
       ...[
         ['fastest', 'group-manual'], ['also-fastest', 'group-manual'], ['wg', 'node-1'],
         ['first', 'node-1'], ['single', 'node-4'],
-      ].map(([name, outbound]) => ({ domain_suffix: [`${name}.example`], action: 'route', outbound })),
+      ].flatMap(([name, outbound]) => [
+        { domain_suffix: [`${name}.example`], ...modernQuic },
+        { domain_suffix: [`${name}.example`], action: 'route', outbound },
+      ]),
+      modernQuic,
     ]);
   });
 
@@ -854,13 +902,19 @@ describe('scenario routing', () => {
       { port: 53, action: 'hijack-dns' },
       { protocol: 'stun', action: 'reject' },
       { network: 'udp', port: [3478, 5349, 19302], action: 'reject' },
+      { domain: ['missing.example'], ...modernQuic },
       { domain: ['missing.example'], action: 'route', outbound: 'node-3' },
+      { domain: ['bad-node.example'], ...modernQuic },
       { domain: ['bad-node.example'], action: 'route', outbound: 'proxy' },
       { domain: ['ignore-target.example'], action: 'route', outbound: 'direct' },
+      { domain_suffix: ['empty.example'], ...modernQuic },
       { domain_suffix: ['empty.example'], action: 'route', outbound: 'proxy' },
+      { domain_suffix: ['deleted.example'], ...modernQuic },
       { domain_suffix: ['deleted.example'], action: 'route', outbound: 'proxy' },
+      { domain_suffix: ['bad-port.example'], ...modernQuic },
       { domain_suffix: ['bad-port.example'], action: 'route', outbound: 'proxy' },
       { domain_suffix: ['blocked.example'], action: 'reject' },
+      modernQuic,
     ]);
   });
 
@@ -947,12 +1001,17 @@ describe('scenario routing', () => {
         action: 'route', outbound: 'direct' },
       { ip_is_private: true, action: 'route', outbound: 'direct' },
       { rule_set: [sharedTag], action: 'reject' },
+      { rule_set: [sharedTag], ...modernQuic },
       { rule_set: [sharedTag], action: 'route', outbound: 'node-1' },
+      { domain_suffix: ['early.example'], ...modernQuic },
       { domain_suffix: ['early.example'], action: 'route', outbound: 'node-1' },
       { rule_set: [sharedTag], action: 'route', outbound: 'direct' },
       { domain_suffix: ['later.example'], action: 'route', outbound: 'direct' },
+      { domain_suffix: GOOGLE_PROXY_DOMAINS, ...modernQuic },
+      googleRoute,
       fallbackRoute,
       { rule_set: [chinaTag, sharedTag], action: 'route', outbound: 'direct' },
+      modernQuic,
     ]);
     expect(config.experimental).toHaveProperty('cache_file', { enabled: true, path: 'runtime/cache.db' });
     const reordered = buildSingBoxConfig(configOptions({ ruleSetMirrorPrefix: mirror }, {
@@ -1170,5 +1229,111 @@ describe('v0.1.6 security and compatibility regressions', () => {
     expect(buildOutboundFromNode(wsNode, 'proxy', undefined, 'modern')).toMatchObject({
       transport: { type: 'ws', path: '/ws', max_early_data: 2048, early_data_header_name: 'X-Early-Data' },
     });
+  });
+});
+
+describe.each(['1.11', 'modern'] as const)('Google Play protection, split-DNS parity and blockQuic (%s)', (schema) => {
+  const quic = schema === 'modern' ? modernQuic : legacyQuic;
+  const reject = schema === 'modern' ? { action: 'reject' } : { action: 'route', outbound: 'block' };
+
+  it('protects Google Play .cn and verification domains ahead of China direct rules by default', () => {
+    expect(GOOGLE_PROXY_DOMAINS).toEqual(expect.arrayContaining([
+      'googleapis.cn', 'gstatic.cn', 'xn--ngstr-lra8j.com', 'dl.google.com', 'gvt1.com', 'play.google.com',
+    ]));
+    const config = buildSingBoxConfig(configOptions({
+      bypassChina: true, tunEnabled: true,
+    }, { schema, platform: 'android', node: hysteria2 }));
+    const route = config.route as { rules: Array<Record<string, unknown>> };
+    const dns = config.dns as { rules: Array<Record<string, unknown>> };
+
+    const googleRouteIndex = route.rules.findIndex((item) => item.domain_suffix === GOOGLE_PROXY_DOMAINS && !('protocol' in item));
+    const googleQuicIndex = route.rules.findIndex((item) => item.domain_suffix === GOOGLE_PROXY_DOMAINS && item.protocol === 'quic');
+    const chinaRouteIndex = route.rules.findIndex((item) => item.domain_suffix === CHINA_DIRECT_FALLBACK_DOMAINS);
+    expect(googleQuicIndex).toBeGreaterThan(-1);
+    expect(googleRouteIndex).toBe(googleQuicIndex + 1);
+    expect(googleRouteIndex).toBeLessThan(chinaRouteIndex);
+    expect(route.rules[route.rules.length - 1]).toEqual(quic);
+    expect(route.rules.some((item) => item.domain_suffix === CHINA_DIRECT_FALLBACK_DOMAINS && item.protocol === 'quic')).toBe(false);
+
+    const googleDnsIndex = dns.rules.findIndex((item) => item.domain_suffix === GOOGLE_PROXY_DOMAINS);
+    const chinaDnsIndex = dns.rules.findIndex((item) => item.domain_suffix === CHINA_DIRECT_FALLBACK_DOMAINS);
+    expect(googleDnsIndex).toBeGreaterThan(-1);
+    expect(googleDnsIndex).toBeLessThan(chinaDnsIndex);
+    expect(dns.rules[googleDnsIndex]).toEqual(googleDns);
+  });
+
+  it('aligns Google Play domains with an enabled google scenario target and excludes geoip sets from DNS', () => {
+    const dedicated: ProxyNode = { ...proxy, id: 'google-node', server: 'google-exit.example.com' };
+    const defaults = createDefaultScenarioRules();
+    const telegramScenario: ScenarioRule = {
+      ...defaults.find(({ presetKey }) => presetKey === 'telegram')!,
+      enabled: true,
+      target: { type: 'proxy' },
+    };
+    const googleNodeScenario: ScenarioRule = {
+      ...defaults.find(({ presetKey }) => presetKey === 'google')!,
+      enabled: true,
+      target: { type: 'node', nodeId: dedicated.id },
+    };
+    const proxied = buildSingBoxConfig(configOptions({ bypassChina: true }, {
+      schema, nodes: [proxy, dedicated], scenarios: [telegramScenario, googleNodeScenario],
+    }));
+    const proxiedRoute = proxied.route as { rules: Array<Record<string, unknown>>; rule_set: Array<{ tag: string; url: string }> };
+    const proxiedDns = proxied.dns as { rules: Array<Record<string, unknown>> };
+    const telegramGeoipTag = proxiedRoute.rule_set.find(({ url }) => url.includes('geoip-telegram'))!.tag;
+    const telegramGeositeTag = proxiedRoute.rule_set.find(({ url }) => url.includes('geosite-telegram'))!.tag;
+
+    expect(proxiedRoute.rules).toContainEqual({ domain_suffix: GOOGLE_PROXY_DOMAINS, action: 'route', outbound: 'node-2' });
+    expect(proxiedDns.rules).toContainEqual({ rule_set: [telegramGeositeTag], action: 'route', server: 'dns-remote' });
+    expect(proxiedDns.rules.some((item) => Array.isArray(item.rule_set) && item.rule_set.includes(telegramGeoipTag))).toBe(false);
+
+    const directGoogle = buildSingBoxConfig(configOptions({ bypassChina: true }, {
+      schema, scenarios: [{ ...googleNodeScenario, target: { type: 'direct' } }],
+    }));
+    expect((directGoogle.route as { rules: object[] }).rules).toContainEqual({
+      domain_suffix: GOOGLE_PROXY_DOMAINS, action: 'route', outbound: 'direct',
+    });
+    expect((directGoogle.route as { rules: Array<Record<string, unknown>> }).rules.some(
+      (item) => item.domain_suffix === GOOGLE_PROXY_DOMAINS && item.protocol === 'quic',
+    )).toBe(false);
+    expect((directGoogle.dns as { rules: object[] }).rules).toContainEqual({
+      domain_suffix: GOOGLE_PROXY_DOMAINS, action: 'route', server: 'dns-direct',
+    });
+
+    const blockedGoogle = buildSingBoxConfig(configOptions({ bypassChina: true }, {
+      schema, scenarios: [{ ...googleNodeScenario, target: { type: 'block' } }],
+    }));
+    expect((blockedGoogle.route as { rules: object[] }).rules).toContainEqual({
+      domain_suffix: GOOGLE_PROXY_DOMAINS, ...reject,
+    });
+    expect((blockedGoogle.dns as { rules: Array<Record<string, unknown>> }).rules.some(
+      (item) => item.domain_suffix === GOOGLE_PROXY_DOMAINS,
+    )).toBe(false);
+  });
+
+  it('respects custom direct rules without QUIC rejection and omits all QUIC blocks when blockQuic is false', () => {
+    const customDirect = buildSingBoxConfig(configOptions({ bypassChina: true, blockQuic: true }, {
+      schema,
+      rules: [
+        rule('dl-direct', { matchType: 'domain', values: ['dl.google.com'], action: 'direct', priority: 1 }),
+        rule('cn-proxy', { matchType: 'domain_suffix', values: ['custom.cn'], action: 'proxy', priority: 2 }),
+      ],
+    }));
+    const directRoute = (customDirect.route as { rules: Array<Record<string, unknown>> }).rules;
+    const directDns = (customDirect.dns as { rules: Array<Record<string, unknown>> }).rules;
+    expect(directRoute.some((item) => Array.isArray(item.domain) && item.domain[0] === 'dl.google.com' && item.protocol === 'quic')).toBe(false);
+    expect(directRoute).toContainEqual({ domain_suffix: ['custom.cn'], ...quic });
+    expect(directDns.slice(-5, -2)).toEqual([
+      { domain: ['dl.google.com'], action: 'route', server: 'dns-direct' },
+      { domain_suffix: ['custom.cn'], action: 'route', server: 'dns-remote' },
+      googleDns,
+    ]);
+
+    const unblocked = buildSingBoxConfig(configOptions({ bypassChina: true, blockQuic: false }, {
+      schema,
+      rules: [rule('cn-proxy', { matchType: 'domain_suffix', values: ['custom.cn'], action: 'proxy' })],
+      scenarios: [scenario('youtube', { presetKey: 'youtube', extraDomainSuffixes: ['googlevideo.com'] })],
+    }));
+    expect((unblocked.route as { rules: Array<Record<string, unknown>> }).rules.some((item) => item.protocol === 'quic')).toBe(false);
   });
 });

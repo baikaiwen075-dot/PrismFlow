@@ -14,6 +14,17 @@ describe('excludeCommonCnApps', () => {
     })
   })
 
+  it('matches the lite, live, video and marketplace app variants by exact package name', () => {
+    const packages = [
+      'com.ss.android.ugc.aweme.lite', 'com.ss.android.ugc.live', 'com.ss.android.article.video',
+      'com.kuaishou.nebula', 'com.taobao.idlefish',
+    ]
+    const apps = [...packages, 'com.ss.android.ugc.aweme.lite.clone'].map((packageName) => ({ packageName, label: 'App' }))
+    expect(excludeCommonCnApps({ mode: 'all', packages: [] }, apps)).toEqual({
+      config: { mode: 'exclude', packages }, count: packages.length,
+    })
+  })
+
   it('merges existing selections, deduplicates and counts matched apps even on repeated taps', () => {
     const current = { mode: 'include' as const, packages: [chrome.packageName, chrome.packageName, wechat.packageName] }
     const apps = [douyin, wechat, douyin]

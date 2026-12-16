@@ -19,8 +19,9 @@ import {
 } from './services/elevation';
 import { electronFetch } from './services/electronFetch';
 import { createDesktopFetch } from './services/networkClient';
-import { watchPowerResume, type ActiveCore } from './services/powerRecovery';
+import { watchNetworkRecovery, watchPowerResume, type ActiveCore } from './services/powerRecovery';
 import { createProbeRunner } from './services/probeRunner';
+import { createProxyClient } from './services/proxyHttp';
 import { isMissing, StateStore } from './services/stateStore';
 import { fetchSubscription } from './services/subscriptionFetcher';
 import { resolveIconPath, resolveTrayColorState, setWindowStatusIcon, TrayManager } from './services/trayManager';
@@ -110,6 +111,7 @@ async function runDesktop(
 
   const core = new CoreProcessManager(executable, runtime, log, (status) => {
     recovery?.cancel();
+    networkRecovery?.cancel();
     activeCore = undefined;
     stopTelemetry();
     // Serialized with proxy writes, independent of long-running downloads on the desktop queue.
@@ -117,10 +119,32 @@ async function runDesktop(
     refreshTray();
     report(new Error(status.error));
   });
-  const recovery = windows ? watchPowerResume(powerMonitor, {
+  const recoveryOptions = {
     signal: shutdown.signal, queue, report,
     current: () => core.getCoreStatus().running ? activeCore : undefined,
     restart: restartSession,
+  };
+  const recovery = windows ? watchPowerResume(powerMonitor, recoveryOptions) : undefined;
+  const networkRecovery = windows ? watchNetworkRecovery({
+    ...recoveryOptions,
+    probe: async (session, probeSignal) => {
+      const client = createProxyClient(session.settings.mixedPort);
+      try {
+        const target = new URL(session.settings.delayTestUrl || 'http://www.gstatic.com/generate_204');
+        if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) return false;
+        target.hash = '';
+        const signal = AbortSignal.any([probeSignal, AbortSignal.timeout(5000)]);
+        // A redirect already proves connectivity. Don't follow it or fall back to a direct request.
+        const reply = await client.request(target, signal);
+        const status = reply.response.statusCode ?? 0;
+        reply.close();
+        return status >= 200 && status < 400;
+      } catch {
+        return false;
+      } finally {
+        client.close();
+      }
+    },
   }) : undefined;
   const probes = createProbeRunner(executable, runtime, async () => probeSchema(await core.getCoreVersion()));
   const fetchNetwork = createDesktopFetch({
@@ -238,7 +262,10 @@ async function runDesktop(
       if (endpoint) {
         clash = new ClashApiClient(endpoint);
         telemetry = new AbortController();
-        void clash.streamTraffic((tick) => send('traffic', tick), telemetry.signal);
+        void clash.streamTraffic((tick) => {
+          if (tick.downBps > 0) networkRecovery?.noteActivity();
+          send('traffic', tick);
+        }, telemetry.signal);
         void clash.streamLogs(log, telemetry.signal);
       }
       activeCore = { nodeId, config: effectiveConfig, settings };
@@ -252,6 +279,7 @@ async function runDesktop(
 
   async function stop(): Promise<void> {
     recovery?.cancel();
+    networkRecovery?.cancel();
     activeCore = undefined;
     stopTelemetry();
     try {
@@ -383,6 +411,7 @@ async function runDesktop(
     startProxy: (...args) => queue(() => start(...args, false)),
     stopProxy: () => {
       recovery?.cancel();
+      networkRecovery?.cancel();
       return queue(stop);
     },
     restartProxy: (...args) => queue(() => start(...args, true)),

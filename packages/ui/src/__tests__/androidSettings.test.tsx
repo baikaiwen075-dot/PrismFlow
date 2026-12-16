@@ -2,7 +2,7 @@ import { createInitialState, type AppSettings } from '@prismflow/core'
 import type { ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { exportBackup, parseBackup } from '../backup'
+import { exportBackup, mergeRestoredState, parseBackup } from '../backup'
 import * as ui from '../components/ui'
 import { translate } from '../i18n'
 import { PrismContext, usePrismController } from '../usePrism'
@@ -46,6 +46,58 @@ describe('Android network controls', () => {
       expect(html).toContain('1400 is recommended on 5G cellular')
     },
   )
+})
+
+describe('per-app proxy restore', () => {
+  function withPolicy(mode: AppSettings['perAppProxy']['mode'], packages: string[]) {
+    const state = createInitialState()
+    state.settings.perAppProxy = { mode, packages }
+    return state
+  }
+
+  it.each(['exclude', 'include', 'all'] as const)('keeps a local Android %s list when restoring defaults', (mode) => {
+    const current = withPolicy(mode, ['com.example.local'])
+    const incoming = createInitialState()
+    incoming.settings.mixedPort = 12345
+    const merged = mergeRestoredState(current, incoming, 'android')
+    expect(merged.settings.mixedPort).toBe(12345)
+    expect(merged.settings.perAppProxy).toEqual(current.settings.perAppProxy)
+    expect(merged.settings.perAppProxy.packages).not.toBe(current.settings.perAppProxy.packages)
+    expect(incoming.settings.perAppProxy).toEqual({ mode: 'all', packages: [] })
+  })
+
+  it.each(['exclude', 'include'] as const)('respects %s mode even with an empty list on Android', (mode) => {
+    const configured = withPolicy(mode, [])
+    const defaults = createInitialState()
+    expect(mergeRestoredState(configured, defaults, 'android').settings.perAppProxy).toEqual(configured.settings.perAppProxy)
+    expect(mergeRestoredState(withPolicy('all', ['com.example.local']), configured, 'android')).toBe(configured)
+  })
+
+  it.each(['exclude', 'include', 'all'] as const)('applies an explicit incoming %s list on Android', (mode) => {
+    const current = withPolicy('exclude', ['com.example.local'])
+    const incoming = withPolicy(mode, ['com.example.remote'])
+    expect(mergeRestoredState(current, incoming, 'android')).toBe(incoming)
+  })
+
+  it('leaves matching defaults untouched on Android', () => {
+    const incoming = createInitialState()
+    expect(mergeRestoredState(createInitialState(), incoming, 'android')).toBe(incoming)
+  })
+
+  it.each(['windows', 'browser', undefined] as const)('keeps incoming defaults on %s', (platform) => {
+    const current = withPolicy('exclude', ['com.example.local'])
+    const incoming = createInitialState()
+    expect(mergeRestoredState(current, incoming, platform)).toBe(incoming)
+  })
+
+  it('round-trips Android apps through a full Windows backup', () => {
+    const android = withPolicy('include', ['com.example.app'])
+    const windows = mergeRestoredState(createInitialState(), android, 'windows')
+    expect(windows).toBe(android)
+    const incoming = parseBackup(JSON.stringify(exportBackup(windows, false)))
+    expect(mergeRestoredState(createInitialState(), incoming, 'android').settings.perAppProxy)
+      .toEqual(android.settings.perAppProxy)
+  })
 })
 
 describe('network settings backups', () => {

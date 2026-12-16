@@ -9,6 +9,8 @@ const COMMON_CHINA_ANDROID_PACKAGES: ReadonlySet<string> = new Set([
   'com.android.bankabc', 'com.chinamworld.bocmbci', 'cmb.pb', 'com.bankcomm.Bankcomm',
   'me.ele', 'com.zhihu.android', 'com.ss.android.article.news', 'com.smile.gifmaker', 'com.douban.frodo',
   'cn.wps.moffice_eng', 'com.alibaba.android.rimet', 'com.tencent.wework', 'com.ss.android.lark', 'ctrip.android.view',
+  'com.ss.android.ugc.aweme.lite', 'com.ss.android.ugc.live', 'com.ss.android.article.video',
+  'com.kuaishou.nebula', 'com.taobao.idlefish',
 ])
 
 export function excludeCommonCnApps(current: PerAppProxyConfig, apps: readonly InstalledAppInfo[]) {

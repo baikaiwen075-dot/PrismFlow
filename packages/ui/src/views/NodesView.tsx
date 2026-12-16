@@ -69,12 +69,18 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
 
   // Group Manager modal state (v2rayN Image 2)
   const [groupManagerOpen, setGroupManagerOpen] = useState(false)
+  const groupTabsRef = useRef<HTMLDivElement>(null)
 
   const batch = useRef<{ cancelled: boolean } | null>(null)
   const atomicGroup = state.groups.some(({ id }) => id === group) ? group : ''
   const visible = sortNodes(filterNodes(state.nodes, { groupId: atomicGroup || undefined, query, protocol: protocol || undefined }), sort, direction)
   const chosen = state.nodes.filter(({ id }) => selected.has(id))
   const targets = chosen.length ? chosen : visible
+
+  useEffect(() => {
+    const activeTab = groupTabsRef.current?.querySelector('.group-tab[aria-pressed="true"]')
+    activeTab?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+  }, [atomicGroup])
 
   function saveNode(node: ProxyNode) {
     return prism.saveNode(node)
@@ -283,6 +289,16 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
     commit((current) => ({ ...current, nodes: deduplicateNodes([...current.nodes, ...createDemoNodes()]) }))
   }
 
+  function groupTab(groupId: string, label: string, count: number) {
+    return (
+      <button key={groupId} type="button" className="group-tab" title={`${label} (${count})`}
+        aria-pressed={atomicGroup === groupId} onClick={() => setGroup(groupId)}>
+        <span className="group-tab-label">{label}</span>
+        <span className="group-tab-count">{count}</span>
+      </button>
+    )
+  }
+
   function rowActions(node: ProxyNode): ReactNode {
     return <>
       <Button className="icon-button" title={t('copy')} aria-label={t('copy')} onClick={() => void bridge.writeClipboard(serializeProxyUri(node))
@@ -330,19 +346,11 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
 
     {/* v2rayN-style editable group tab strip (Image 2) */}
     <div className="group-bar-wrap">
-      <div className="group-tabs" role="group" aria-label={t('group')}>
-        <button type="button" className="group-tab" aria-pressed={atomicGroup === ''} onClick={() => setGroup('')}>
-          <span>{t('all')}</span>
-          <span className="group-tab-count">{state.nodes.length}</span>
-        </button>
+      <div className="group-tabs" ref={groupTabsRef} role="group" aria-label={t('group')}>
+        {groupTab('', t('all'), state.nodes.length)}
         {state.groups.map((item) => {
           const count = state.nodes.filter((node) => node.groupId === item.id).length
-          return (
-            <button key={item.id} type="button" className="group-tab" aria-pressed={atomicGroup === item.id} onClick={() => setGroup(item.id)}>
-              <span>{groupName(item, t('manual'))}</span>
-              <span className="group-tab-count">{count}</span>
-            </button>
-          )
+          return groupTab(item.id, groupName(item, t('manual')), count)
         })}
       </div>
       <button

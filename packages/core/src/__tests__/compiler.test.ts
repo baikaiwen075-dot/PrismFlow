@@ -76,6 +76,21 @@ const googleDns = { domain_suffix: GOOGLE_PROXY_DOMAINS, action: 'route', server
 const legacyQuic = { protocol: 'quic', action: 'route', outbound: 'block' };
 const modernQuic = { protocol: 'quic', action: 'reject' };
 
+it('keeps domestic video, OEM and cloud fallback domains unique and excludes overseas services', () => {
+  expect(new Set(CHINA_DIRECT_FALLBACK_DOMAINS).size).toBe(CHINA_DIRECT_FALLBACK_DOMAINS.length);
+  expect(CHINA_DIRECT_FALLBACK_DOMAINS).toEqual(expect.arrayContaining([
+    'volces.com', 'volccdn.com', 'volcengine.com', 'ibytedtos.com', 'bytetos.com', 'bytednsdoc.com',
+    'byteacctimg.com', 'byteeffecttos.com', 'toutiaovod.com', 'toutiaostatic.com', 'toutiaopage.com',
+    'zjcdn.com', 'bdurl.net', 'jinritemai.com', 'ecombdapi.com', 'ecombdimg.com', 'douyinfe.com',
+    'coloros.com', 'heytapimage.com', 'heytapdl.com', 'oppomobile.com', 'allawnos.com',
+    'vivo.com', 'iqoo.com', 'vmall.com', 'dbankcdn.com', 'hihonor.com',
+    'kuaishou.com', 'yximgs.com', 'kwimgs.com', 'myqcloud.com', 'qcloud.com', 'gtimg.com',
+  ]));
+  for (const domain of ['tiktok.com', 'tiktokv.com', 'tiktokcdn.com', 'byteoversea.com', 'coze.com']) {
+    expect(CHINA_DIRECT_FALLBACK_DOMAINS).not.toContain(domain);
+  }
+});
+
 describe.each(['1.11', 'modern'] as const)('built-in China routing (%s)', (schema) => {
   const quic = schema === 'modern' ? modernQuic : legacyQuic;
 
@@ -256,9 +271,19 @@ function windowsHysteriaConfig(tunEnabled: boolean) {
 
 const configuredSingBox = process.env.PRISMFLOW_SING_BOX_PATH;
 const singBox = configuredSingBox ?? (process.env.APPDATA && join(process.env.APPDATA, 'PrismFlow', 'bin', 'sing-box.exe'));
-const hasSingBox114 = singBox && existsSync(singBox) && /^sing-box version 1\.14\.\d+\r?$/m.test(
-  spawnSync(singBox, ['version'], { encoding: 'utf8', windowsHide: true, timeout: 5000 }).stdout ?? '',
-);
+
+function readSingBoxVersion(binary: string): string {
+  const directory = mkdtempSync(join(tmpdir(), 'prismflow-version-'));
+  try {
+    return spawnSync(binary, ['version'], {
+      cwd: directory, encoding: 'utf8', windowsHide: true, timeout: 5000,
+    }).stdout ?? '';
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+const hasSingBox114 = singBox && existsSync(singBox) && /^sing-box version 1\.14\.\d+\r?$/m.test(readSingBoxVersion(singBox));
 
 it.skipIf(!configuredSingBox && !hasSingBox114).each([
   ['Windows Hysteria2 and DoH without TUN', () => windowsHysteriaConfig(false)],
@@ -1252,6 +1277,7 @@ describe.each(['1.11', 'modern'] as const)('Google Play protection, split-DNS pa
     expect(googleQuicIndex).toBeGreaterThan(-1);
     expect(googleRouteIndex).toBe(googleQuicIndex + 1);
     expect(googleRouteIndex).toBeLessThan(chinaRouteIndex);
+    expect(route.rules[chinaRouteIndex]).toEqual(fallbackRoute);
     expect(route.rules[route.rules.length - 1]).toEqual(quic);
     expect(route.rules.some((item) => item.domain_suffix === CHINA_DIRECT_FALLBACK_DOMAINS && item.protocol === 'quic')).toBe(false);
 
@@ -1259,6 +1285,7 @@ describe.each(['1.11', 'modern'] as const)('Google Play protection, split-DNS pa
     const chinaDnsIndex = dns.rules.findIndex((item) => item.domain_suffix === CHINA_DIRECT_FALLBACK_DOMAINS);
     expect(googleDnsIndex).toBeGreaterThan(-1);
     expect(googleDnsIndex).toBeLessThan(chinaDnsIndex);
+    expect(dns.rules[chinaDnsIndex]).toEqual(fallbackDns);
     expect(dns.rules[googleDnsIndex]).toEqual(googleDns);
   });
 

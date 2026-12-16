@@ -2,6 +2,7 @@ import { buildSingBoxConfig, createInitialState, filterNodes, MANUAL_GROUP_ID, n
   serializeProxyUri, type AppSettings, type CoreStatus, type LogEntry, type PersistedState,
   type PlatformInfo, type ProxyNode, type RoutingRule, type ScenarioRule, type SubscriptionGroup, type UpdateProgressEvent } from '@prismflow/core'
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
+import { mergeRestoredState } from './backup'
 import { getPrismBridge } from './bridge'
 import { type Message, translate } from './i18n'
 import { emptyTraffic, id } from './model'
@@ -275,9 +276,11 @@ export function usePrismController() {
   })
 
   const replaceState = (next: PersistedState) => run(async () => {
+    const merged = mergeRestoredState(stateRef.current, next, platform.platform)
     if (statusRef.current.running) await bridge.stopProxy()
+    if (platform.platform === 'android') await bridge.setPerAppProxy(merged.settings.perAppProxy).catch(() => {})
     setHistory([])
-    commit(() => next)
+    commit(() => merged)
   })
 
   const saveNode = (node: ProxyNode) => run(async () => {

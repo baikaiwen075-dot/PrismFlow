@@ -1,4 +1,4 @@
-import { createDefaultSettings, createInitialState, isScenario, isValidGithubRepo, isValidHttpsUrl, isValidRuleSetUrl, MANUAL_GROUP_ID, normalizePersistedState, type AppSettings, type PersistedState, type ProxyNode,
+import { createDefaultSettings, createInitialState, isScenario, isValidGithubRepo, isValidHttpsUrl, isValidRuleSetUrl, MANUAL_GROUP_ID, normalizePersistedState, type AppSettings, type NativePlatform, type PersistedState, type ProxyNode,
   type RoutingRule, type SubscriptionGroup } from '@prismflow/core'
 import { matchTypes, protocols, routingModes, ruleActions, validHttpUrl, validateNode, validRuleValues } from './model'
 
@@ -182,6 +182,19 @@ export function parseBackup(json: string): PersistedState {
       && scenarios.every(({ ruleSetUrls }) => ruleSetUrls.every(isValidRuleSetUrl)))
   }
   return state
+}
+
+export function mergeRestoredState(current: PersistedState, incoming: PersistedState, platform?: NativePlatform | 'browser'): PersistedState {
+  // Other platforms may export the default policy without ever configuring Android apps.
+  const local = current.settings.perAppProxy
+  const restored = incoming.settings.perAppProxy
+  if (platform !== 'android' || restored.mode !== 'all' || restored.packages.length > 0
+    || (local.mode === 'all' && local.packages.length === 0)) return incoming
+
+  return {
+    ...incoming,
+    settings: { ...incoming.settings, perAppProxy: { mode: local.mode, packages: [...local.packages] } },
+  }
 }
 
 export function exportBackup(state: PersistedState, sanitized: boolean) {

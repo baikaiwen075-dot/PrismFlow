@@ -125,6 +125,7 @@ internal object LibboxAdapter {
         private val connectivity = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
         private var monitor: ConnectivityManager.NetworkCallback? = null
         private var networks = PhysicalNetworks<Network> { it.networkHandle }
+        @Volatile private var closed = false
 
         val binding = binding("PlatformInterface") { method, args ->
             when (method.lowercase()) {
@@ -146,7 +147,7 @@ internal object LibboxAdapter {
                 }
                 "packagenamebyuid" -> context.packageManager.getPackagesForUid(args[0] as Int)?.firstOrNull().orEmpty()
                 "uidbypackagename" -> context.packageManager.getApplicationInfo(args[0] as String, 0).uid
-                "startdefaultinterfacemonitor" -> { startMonitor(args[0]); null }
+                "startdefaultinterfacemonitor" -> { if (!closed) startMonitor(args[0]); null }
                 "closedefaultinterfacemonitor" -> { close(); null }
                 "getinterfaces" -> interfaces()
                 else -> error("Unsupported libbox platform method $method")
@@ -155,16 +156,19 @@ internal object LibboxAdapter {
 
         @Synchronized
         private fun startMonitor(listener: Any) {
-            close()
+            if (closed) return
+            stopMonitor()
             val request = NetworkRequest.Builder()
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 .build()
             fun publish() {
+                if (closed) return
                 networks.publish(
                     indexOf = { name -> runCatching { NetworkInterface.getByName(name)?.index }.getOrNull() },
                     bind = { vpn?.updateUnderlyingNetwork(it) },
                     notify = { link ->
+                        if (closed) return@publish
                         if (link == null) listener.call("updateDefaultInterface", "", -1, false, false)
                         else listener.call("updateDefaultInterface", link.name, link.index, link.expensive, false)
                     },
@@ -174,7 +178,7 @@ internal object LibboxAdapter {
                 private fun update(change: PhysicalNetworks<Network>.() -> Unit) {
                     synchronized(this@Platform) {
                         // A callback already queued at unregister must not touch a later listener.
-                        if (monitor !== this) return
+                        if (closed || monitor !== this) return
                         networks.change()
                         runCatching { publish() }.onFailure {
                             vpn?.emitLog("Could not update the physical network interface", "warn")
@@ -196,6 +200,20 @@ internal object LibboxAdapter {
             monitor = callback
             networks = connectivity.physicalNetworks()
             publish()
+        }
+
+        @Synchronized
+        private fun stopMonitor() {
+            val previous = monitor
+            monitor = null
+            networks.clear()
+            if (previous != null) runCatching { connectivity.unregisterNetworkCallback(previous) }
+        }
+
+        @Synchronized
+        override fun close() {
+            closed = true
+            stopMonitor()
         }
 
         @Suppress("DEPRECATION")
@@ -230,13 +248,5 @@ internal object LibboxAdapter {
                     call("setDNSServer", iterator("StringIterator", links.dnsServers.mapNotNull { it.hostAddress }))
                 }
             })
-
-        @Synchronized
-        override fun close() {
-            val previous = monitor
-            monitor = null
-            networks.clear()
-            if (previous != null) runCatching { connectivity.unregisterNetworkCallback(previous) }
-        }
     }
 }

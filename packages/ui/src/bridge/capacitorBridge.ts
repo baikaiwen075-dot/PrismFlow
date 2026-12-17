@@ -44,40 +44,44 @@ export function createCapacitorBridge(plugin: NativePlugin): PrismBridge {
     settings: AppSettings,
     onProgress?: (progress: TestBatchProgress) => void,
   ): Promise<NodeTestResult[]> => {
-    const probes: Array<{ nodeId: string; config: Record<string, unknown> }> = []
+    const maxBatchPorts = 16
+    const batches: Array<{ config: Record<string, unknown>; nodeIds: string[] }> = []
     const failures = new Map<string, NodeTestResult>()
     let completed = 0
-    for (const node of nodes) {
+    const recordFailure = (nodeId: string, reason: string) => {
+      const result: NodeTestResult = kind === 'speed'
+        ? { nodeId, kind: 'speed', bytesPerSecond: 0, error: reason }
+        : { nodeId, kind: 'realDelay', latencyMs: -1, error: reason }
+      failures.set(nodeId, result)
+      onProgress?.({ kind, completed: ++completed, total: nodes.length, result })
+    }
+    for (let index = 0; index < nodes.length; index += maxBatchPorts) {
+      const chunk = nodes.slice(index, index + maxBatchPorts)
       try {
         const built = buildProbeBatchConfig({
-          nodes: [node],
+          nodes: chunk,
           startPort: 1,
           hysteria2DefaultUpMbps: settings.hysteria2DefaultUpMbps,
           hysteria2DefaultDownMbps: settings.hysteria2DefaultDownMbps,
         })
-        if (built.portMap.length === 1) {
-          probes.push({ nodeId: node.id, config: built.config })
-          continue
+        for (const skipped of built.skipped ?? []) {
+          recordFailure(skipped.nodeId, skipped.error || 'Unsupported node configuration')
         }
-        const reason = built.skipped?.[0]?.error ?? 'Unsupported node configuration'
-        const result: NodeTestResult = kind === 'speed'
-          ? { nodeId: node.id, kind: 'speed', bytesPerSecond: 0, error: reason }
-          : { nodeId: node.id, kind: 'realDelay', latencyMs: -1, error: reason }
-        failures.set(node.id, result)
-        onProgress?.({ kind, completed: ++completed, total: nodes.length, result })
+        if (built.portMap.length > 0) {
+          batches.push({
+            config: built.config,
+            nodeIds: built.portMap.map(({ nodeId }) => nodeId),
+          })
+        }
       } catch (error) {
         const reason = error instanceof Error ? error.message : 'Unsupported node configuration'
-        const result: NodeTestResult = kind === 'speed'
-          ? { nodeId: node.id, kind: 'speed', bytesPerSecond: 0, error: reason }
-          : { nodeId: node.id, kind: 'realDelay', latencyMs: -1, error: reason }
-        failures.set(node.id, result)
-        onProgress?.({ kind, completed: ++completed, total: nodes.length, result })
+        for (const node of chunk) recordFailure(node.id, reason)
       }
     }
-    if (!probes.length) {
+    if (!batches.length) {
       return nodes.map((node) => failures.get(node.id)!)
     }
-    const nativeResults = await test(method, { settings, probes }, onProgress
+    const nativeResults = await test(method, { settings, batches }, onProgress
       ? (progress) => onProgress({ ...progress, completed: failures.size + progress.completed, total: nodes.length })
       : undefined)
     const byId = new Map<string, NodeTestResult>(failures)

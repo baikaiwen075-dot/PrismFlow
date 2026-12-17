@@ -560,8 +560,8 @@ class ProxyBridgePlugin : Plugin() {
                 } catch (error: CancellationException) {
                     call.reject("Tests cancelled")
                     throw error
-                } catch (_: Exception) {
-                    call.reject("Invalid test parameters")
+                } catch (_: Throwable) {
+                    call.reject("Test batch failed")
                 }
             }
         }
@@ -572,13 +572,37 @@ class ProxyBridgePlugin : Plugin() {
         val speed = kind == "speed"
         val prefix = if (speed) "speedTest" else "delayTest"
         val settings = call.getObject("settings")
-        val rows = checkNotNull(call.getArray(if (tcping) "nodes" else "probes"))
         val timeout = (if (tcping) call.getInt("timeoutMs") ?: 5_000
             else checkNotNull(settings).getInt(prefix + "TimeoutMs")).coerceIn(250, 60_000)
         val concurrency = (if (tcping) call.getInt("concurrency") ?: 8
             else checkNotNull(settings).getInt(prefix + "Concurrency")).coerceIn(1, if (tcping) 16 else 4)
         val url = if (tcping) null else httpUrl(checkNotNull(settings?.getString(prefix + "Url")))
         val results = JSONArray()
+        val batchId = call.getString("batchId")
+        if (!tcping) {
+            val batches = call.getArray("batches")
+            if (batches != null) {
+                var total = 0
+                for (i in 0 until batches.length()) {
+                    total += batches.getJSONObject(i).getJSONArray("nodeIds").length()
+                }
+                var completed = 0
+                val progressLock = Mutex()
+                for (i in 0 until batches.length()) {
+                    val batch = batches.getJSONObject(i)
+                    val batchResults = withContext(Dispatchers.IO) {
+                        NodeProbes.runBatch(context, batch, checkNotNull(url), timeout, speed, concurrency) { _, result ->
+                            val count = progressLock.withLock { ++completed }
+                            notifyListeners("testProgress", JSObject().put("batchId", batchId)
+                                .put("kind", kind).put("completed", count).put("total", total).put("result", result))
+                        }
+                    }
+                    batchResults.forEach { results.put(it) }
+                }
+                return@coroutineScope JSObject().put("results", results)
+            }
+        }
+        val rows = checkNotNull(call.getArray(if (tcping) "nodes" else "probes"))
         var completed = 0
         (0 until rows.length()).chunked(concurrency).forEach { chunk ->
             chunk.map { index ->
@@ -596,7 +620,7 @@ class ProxyBridgePlugin : Plugin() {
                             if (speed) "bytesPerSecond" else "latencyMs", if (speed) 0 else -1)
                     }
                     result.put("kind", kind).put("nodeId", row.getString(if (tcping) "id" else "nodeId"))
-                    notifyListeners("testProgress", JSObject().put("batchId", call.getString("batchId"))
+                    notifyListeners("testProgress", JSObject().put("batchId", batchId)
                         .put("kind", kind).put("completed", ++completed).put("total", rows.length()).put("result", result))
                     result
                 }

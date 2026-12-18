@@ -708,10 +708,43 @@ svg { flex: none; }
   color: var(--ink-secondary);
 }
 
+.bento-tile-head {
+  width: 100%;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.bento-traffic-total {
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-primary);
+}
+
+.bento-sparkline-wrap {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bento-traffic-meta {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-secondary);
+}
+
 /* Gridline-free silky curve */
 .sparkline {
   width: 100%;
-  height: 76px;
+  height: 64px;
   display: block;
   overflow: visible;
 }

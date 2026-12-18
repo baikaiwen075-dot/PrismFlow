@@ -1,6 +1,6 @@
 import { useId } from 'react'
 import { ChevronRight } from 'lucide-react'
-import { formatSpeed, sortNodes } from '@prismflow/core'
+import { formatBytes, formatSpeed, sortNodes } from '@prismflow/core'
 import { ConnectButton, ModeSwitch } from '../components/ProxyControls'
 import { Button, PageTitle, Switch } from '../components/ui'
 import { emptyTraffic } from '../model'
@@ -19,12 +19,19 @@ function SmoothCurve() {
   ])
   const polyline = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ')
 
+  const totalBytes = traffic.upTotal + traffic.downTotal
+
   return <>
+    <div className="bento-tile-head">
+      <span className="bento-tile-label">{t('throughput')}</span>
+      <span className="bento-traffic-total" title={t('session')}>{formatBytes(totalBytes)}</span>
+    </div>
     <div className="bento-speed-row">
       <strong>{formatSpeed(traffic.downBps)}</strong>
       <span>↑ {formatSpeed(traffic.upBps)}</span>
     </div>
-    <svg className="sparkline" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" role="img" aria-label={t('throughput')}>
+    <div className="bento-sparkline-wrap">
+      <svg className="sparkline" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" role="img" aria-label={t('throughput')}>
       <defs>
         <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.18" />
@@ -41,7 +48,12 @@ function SmoothCurve() {
         strokeLinejoin="round"
         vectorEffect="non-scaling-stroke"
       />
-    </svg>
+      </svg>
+      <div className="bento-traffic-meta" aria-label={t('session')}>
+        <span>{t('session')}</span>
+        <span>↓ {formatBytes(traffic.downTotal)} · ↑ {formatBytes(traffic.upTotal)}</span>
+      </div>
+    </div>
   </>
 }
 
@@ -109,7 +121,6 @@ export function DashboardView({ openNodes }: { openNodes: () => void }) {
       </section>
 
       <section className="bento-tile tile-white">
-        <span className="bento-tile-label">{t('throughput')}</span>
         <SmoothCurve />
       </section>
 

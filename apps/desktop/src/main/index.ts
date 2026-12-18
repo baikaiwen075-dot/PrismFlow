@@ -190,9 +190,11 @@ async function runDesktop(
   }
 
   function stopTelemetry(): void {
+    const hadTelemetry = telemetry !== undefined;
     telemetry?.abort();
     telemetry = undefined;
     clash = undefined;
+    if (hadTelemetry) send('traffic', { upBps: 0, downBps: 0, upTotal: 0, downTotal: 0 });
   }
 
   async function applySystemProxy(

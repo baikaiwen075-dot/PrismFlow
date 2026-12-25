@@ -2,7 +2,7 @@ import { buildProbeBatchConfig, isValidGithubRepo, isValidHttpsUrl, normalizePer
   type PrismBridge, type ProxyNode, type TestBatchProgress, type NodeTestResult } from '@prismflow/core'
 
 interface ListenerHandle { remove(): Promise<void> }
-type NativeMethod = Exclude<keyof PrismBridge, 'onTraffic' | 'onLog' | 'onUpdateProgress'>
+type NativeMethod = Exclude<keyof PrismBridge, 'onTraffic' | 'onLog' | 'onUpdateProgress' | 'onStatusChange' | 'onStateChange' | 'getTelemetrySnapshot'>
 type NativePlugin = Record<NativeMethod, (options?: object) => Promise<unknown>> & {
   addListener(event: string, listener: (value: never) => void): ListenerHandle | Promise<ListenerHandle>
 }
@@ -102,6 +102,9 @@ export function createCapacitorBridge(plugin: NativePlugin): PrismBridge {
     startProxy: (nodeId, configJson, settings) => invoke('startProxy', { nodeId, configJson, settings }),
     stopProxy: () => invoke('stopProxy'),
     restartProxy: (nodeId, configJson, settings) => invoke('restartProxy', { nodeId, configJson, settings }),
+    selectNode: async (nodeId, outboundTag) => (await invoke<{ switched: boolean }>('selectNode', { nodeId, outboundTag })).switched,
+    setRoutingMode: async (mode) => (await invoke<{ switched: boolean }>('setRoutingMode', { mode })).switched,
+    onStatusChange: (listener) => subscribe('statusChange', listener),
     loadState: async () => {
       const { state } = await invoke<{ state: unknown }>('loadState')
       return normalizePersistedState(state)

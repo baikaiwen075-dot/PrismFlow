@@ -319,6 +319,11 @@ export interface UpdateProgressEvent {
 export interface PrismBridge {
   getPlatformInfo(): Promise<PlatformInfo>;
   getCoreStatus(): Promise<CoreStatus>;
+  selectNode?(nodeId: string, outboundTag: string): Promise<boolean>;
+  setRoutingMode?(mode: RoutingMode): Promise<boolean>;
+  getTelemetrySnapshot?(): Promise<{ history: TrafficTick[]; logs: LogEntry[] }>;
+  onStatusChange?(listener: (status: CoreStatus) => void): () => void;
+  onStateChange?(listener: (state: PersistedState) => void): () => void;
   startProxy(nodeId: string, configJson: string, settings: AppSettings): Promise<void>;
   stopProxy(): Promise<void>;
   restartProxy(nodeId: string, configJson: string, settings: AppSettings): Promise<void>;
@@ -381,6 +386,8 @@ export interface SingBoxConfigOptions {
   groups?: SubscriptionGroup[];
   scenarios?: ScenarioRule[];
   cacheFilePath?: string;
+  logLevel?: LogEntry['level'];
+  hotSwitch?: boolean;
   clashApiSecret: string;
   platform?: NativePlatform;
   /** The default uses the sing-box 1.11/1.12 configuration format. */

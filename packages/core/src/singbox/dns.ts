@@ -61,7 +61,7 @@ function dnsServer(
 }
 
 export function buildDnsConfig(
-  { node, settings, schema }: SingBoxConfigOptions,
+  { node, settings, schema, hotSwitch }: SingBoxConfigOptions,
   chinaDnsTags: string[],
   splitDnsRules: Array<Record<string, unknown>>,
 ): Record<string, unknown> {
@@ -90,10 +90,16 @@ export function buildDnsConfig(
       rules.push({ query_type: ['AAAA'], action: 'route', server: 'dns-no-aaaa' });
     }
   }
+  if (hotSwitch === true && !directMode) {
+    rules.push({ clash_mode: 'Direct', action: 'route', server: 'dns-direct' });
+    if (!settings.fakeIpEnabled) rules.push({ clash_mode: 'Global', action: 'route', server: 'dns-remote' });
+  }
   if (settings.routingMode === 'rule' && settings.bypassChina) {
-    rules.push(...splitDnsRules);
-    rules.push({ domain_suffix: CHINA_DIRECT_FALLBACK_DOMAINS, action: 'route', server: 'dns-direct' });
-    if (chinaDnsTags.length) rules.push({ rule_set: chinaDnsTags, action: 'route', server: 'dns-direct' });
+    // With FakeIP, Global must fall through to the fake address server or DNS final.
+    const split = hotSwitch === true && settings.fakeIpEnabled ? { clash_mode: 'Rule' } : undefined;
+    rules.push(...(split ? splitDnsRules.map((rule) => ({ ...split, ...rule })) : splitDnsRules));
+    rules.push({ ...split, domain_suffix: CHINA_DIRECT_FALLBACK_DOMAINS, action: 'route', server: 'dns-direct' });
+    if (chinaDnsTags.length) rules.push({ ...split, rule_set: chinaDnsTags, action: 'route', server: 'dns-direct' });
   }
   if (settings.fakeIpEnabled) {
     servers.push(modern

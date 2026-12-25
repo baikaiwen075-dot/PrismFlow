@@ -59,8 +59,12 @@ describe('ProbeRunner', () => {
     const [unused] = await allocateProbePorts(1);
     const runner = new ProbeRunner(vi.fn());
     const progress: TestBatchProgress[] = [];
-    const result = await runner.testTcping([node('reachable', port), node('unreachable', unused)], 500, 2,
+    expect(runner.hasActiveTests()).toBe(false);
+    const batch = runner.testTcping([node('reachable', port), node('unreachable', unused)], 500, 2,
       (event) => progress.push(event));
+    expect(runner.hasActiveTests()).toBe(true);
+    const result = await batch;
+    expect(runner.hasActiveTests()).toBe(false);
     expect(result[0]).toMatchObject({ nodeId: 'reachable', kind: 'tcping', latencyMs: expect.any(Number) });
     expect(result[0]).not.toHaveProperty('error');
     expect(result[1]).toMatchObject({ nodeId: 'unreachable', latencyMs: -1 });
@@ -68,6 +72,7 @@ describe('ProbeRunner', () => {
 
     const cancelled = await runner.testTcping([node('first', port), node('second', port)], 500, 1,
       () => { void runner.cancelTests(); });
+    expect(runner.hasActiveTests()).toBe(false);
     expect(cancelled.map(({ nodeId }) => nodeId)).toEqual(['first']);
   });
 

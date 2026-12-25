@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   ArrowDownUp, Camera, ChevronDown, ClipboardPaste, Copy, Ellipsis, FolderInput, Gauge, ImageUp,
   ListFilter, Monitor, Pencil, Plus, QrCode, Search, Zap,
@@ -6,7 +6,7 @@ import {
 import {
   deduplicateNodes, filterNodes, MANUAL_GROUP_ID, parseProxyUris, parseSubscriptionContent,
   removeInvalidNodes, serializeProxyUri, sortNodes,
-  type NodeSortKey, type NodeTestResult, type ProxyNode, type ProxyProtocol,
+  type NodeSortKey, type ProxyNode, type ProxyProtocol,
   type SortDirection, type TestBatchProgress,
 } from '@prismflow/core'
 import { createDemoNodes } from '../bridge/mockBridge'
@@ -15,7 +15,9 @@ import { NodeEditor } from '../components/NodeEditor'
 import { QrScannerDialog } from '../components/QrScannerDialog'
 import { ShareDialog } from '../components/ShareDialog'
 import { Button, Confirm, Empty, Modal, PageTitle, Progress } from '../components/ui'
-import { groupName, id, protocols, testedMetrics } from '../model'
+import type { Translate } from '../i18n'
+import { groupName, id, protocols } from '../model'
+import { runProbeBatch } from '../probeBatch'
 import { captureAndDecodeScreenQr, decodeQrFromDataUrl, decodeQrFromImageBlob, type ScreenScanResult } from '../qr/decoder'
 import { usePrism } from '../usePrism'
 
@@ -24,19 +26,48 @@ type Sort = (typeof sorts)[number]
 const testNames = { realDelay: 'testDelay', speed: 'testSpeed' } as const
 type TestKind = keyof typeof testNames
 
-function Latency({ value }: { value?: number | null }) {
-  const { t } = usePrism()
+function Latency({ value, t }: { value?: number | null; t: Translate }) {
   if (value == null) return <span className="subtle" title={t('untested')}>—</span>
   if (value < 0) return <span className="pill metric neutral">{t('timeout')}</span>
   return <span className={'pill metric ' + (value < 1000 ? 'good' : 'warning')}>{Math.round(value)} ms</span>
 }
 
-function Speed({ value }: { value?: number | null }) {
-  const { t } = usePrism()
+function Speed({ value, t }: { value?: number | null; t: Translate }) {
   if (value == null) return <span className="subtle" title={t('untested')}>—</span>
   if (value < 0) return <span className="pill metric neutral">{t('unavailable')}</span>
   return <span className="speed-value"><strong>{(value / 8).toFixed(2)} MB/s</strong><small>{value.toFixed(1)} Mbps</small></span>
 }
+
+const NodeRow = memo(function NodeRow({ node, selected, active, busy, t, select, connect, copy, actions }: {
+  node: ProxyNode
+  selected: boolean
+  active: boolean
+  busy: boolean
+  t: Translate
+  select: (id: string, enabled: boolean) => void
+  connect: (node: ProxyNode) => void
+  copy: (node: ProxyNode) => void
+  actions: (node: ProxyNode) => void
+}) {
+  return <tr className={selected ? 'selected-row' : ''}>
+    <td className="checkbox-cell">
+      <input type="checkbox" checked={selected} aria-label={t('selected') + ' · ' + node.name}
+        onChange={(event) => select(node.id, event.target.checked)} />
+    </td>
+    <td className="node-name"><strong>{node.name}</strong><small>{node.server}:{node.port}</small></td>
+    <td className="node-protocol"><span className="protocol">{node.protocol}</span></td>
+    <td className="node-metric" data-label={t('realDelay')}><Latency t={t} value={node.metrics?.realDelayMs} /></td>
+    <td className="node-metric" data-label={t('speed')}><Speed t={t} value={node.metrics?.speedMbps} /></td>
+    <td className="node-row-actions"><div className="toolbar">
+      {active
+        ? <span className="pill good">{t('active')}</span>
+        : <Button className="pill-btn" disabled={busy} onClick={() => connect(node)}>{t('connect')}</Button>}
+      <Button className="icon-button" title={t('copy')} aria-label={t('copy')} onClick={() => copy(node)}><Copy /></Button>
+      <Button className="icon-button" title={t('actions')} aria-label={t('actions') + ' · ' + node.name}
+        onClick={() => actions(node)}><Ellipsis /></Button>
+    </div></td>
+  </tr>
+})
 
 export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
   const prism = usePrism()
@@ -72,15 +103,25 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
   const groupTabsRef = useRef<HTMLDivElement>(null)
 
   const batch = useRef<{ cancelled: boolean } | null>(null)
-  const atomicGroup = state.groups.some(({ id }) => id === group) ? group : ''
-  const visible = sortNodes(filterNodes(state.nodes, { groupId: atomicGroup || undefined, query, protocol: protocol || undefined }), sort, direction)
-  const chosen = state.nodes.filter(({ id }) => selected.has(id))
+  const atomicGroup = isActiveView && state.groups.some(({ id }) => id === group) ? group : ''
+  const groupCounts = useMemo(() => {
+    const counts = new Map<string, number>()
+    if (isActiveView) {
+      for (const { groupId } of state.nodes) counts.set(groupId, (counts.get(groupId) ?? 0) + 1)
+    }
+    return counts
+  }, [isActiveView, state.nodes])
+  const visible = useMemo(() => isActiveView ? sortNodes(filterNodes(state.nodes, {
+    groupId: atomicGroup || undefined, query, protocol: protocol || undefined,
+  }), sort, direction) : [], [isActiveView, state.nodes, atomicGroup, query, protocol, sort, direction])
+  const chosen = useMemo(() => isActiveView && selected.size ? state.nodes.filter(({ id }) => selected.has(id)) : [],
+    [isActiveView, state.nodes, selected])
   const targets = chosen.length ? chosen : visible
 
   useEffect(() => {
     const activeTab = groupTabsRef.current?.querySelector('.group-tab[aria-pressed="true"]')
     activeTab?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
-  }, [atomicGroup])
+  }, [atomicGroup, isActiveView])
 
   function saveNode(node: ProxyNode) {
     return prism.saveNode(node)
@@ -183,7 +224,7 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
 
   // Close QR popover on outside click / Escape
   useEffect(() => {
-    if (!qrMenuOpen) return
+    if (!isActiveView || !qrMenuOpen) return
     const onPointerDown = (event: PointerEvent) => {
       if (qrMenuRef.current && !qrMenuRef.current.contains(event.target as Node)) setQrMenuOpen(false)
     }
@@ -196,7 +237,26 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
       window.removeEventListener('pointerdown', onPointerDown)
       window.removeEventListener('keydown', onKey)
     }
-  }, [qrMenuOpen])
+  }, [isActiveView, qrMenuOpen])
+
+  const select = useCallback((nodeId: string, enabled: boolean) => {
+    setSelected((current) => {
+      const next = new Set(current)
+      if (enabled) next.add(nodeId)
+      else next.delete(nodeId)
+      return next
+    })
+  }, [])
+
+  const copy = useCallback((node: ProxyNode) => {
+    const uri = serializeProxyUri(node)
+    void bridge.writeClipboard(uri).then(() => setNotice({ key: 'copied' }), () => {
+      setActions(undefined)
+      setShare(uri)
+    })
+  }, [bridge, setNotice])
+
+  if (!isActiveView) return null
 
   async function importClipboard() {
     try {
@@ -219,27 +279,10 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
     batch.current = operation
     setTesting(true)
     setProgress({ kind, completed: 0, total: targets.length })
-    const tested = new Map(targets.map(({ id, updatedAt }) => [id, updatedAt]))
-    function apply(results: NodeTestResult[]) {
-      const metrics = new Map(results.map((result) => [result.nodeId, testedMetrics(result)]))
-      commit((current) => ({
-        ...current, nodes: current.nodes.map((node) => {
-          const next = metrics.get(node.id)
-          return next && tested.get(node.id) === node.updatedAt ? { ...node, metrics: { ...node.metrics, ...next } } : node
-        }),
-      }))
-    }
-    const onProgress = (event: TestBatchProgress) => {
-      if (batch.current !== operation || operation.cancelled) return
-      setProgress({ ...event, kind })
-      if (event.result) apply([event.result])
-    }
     try {
-      const settings = state.settings
-      const result = await (kind === 'realDelay'
-        ? bridge.testRealDelay(targets, settings, onProgress)
-        : bridge.testDownloadSpeed(targets, settings, onProgress))
-      if (result.length) apply(result)
+      await runProbeBatch(prism, kind, targets, state.settings,
+        () => batch.current === operation && !operation.cancelled,
+        (event) => setProgress({ ...event, kind }))
       if (!operation.cancelled) setProgress({ kind, completed: targets.length, total: targets.length })
       setNotice({ key: operation.cancelled ? 'cancelled' : 'complete' })
     } catch (error) {
@@ -299,14 +342,6 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
     )
   }
 
-  function rowActions(node: ProxyNode): ReactNode {
-    return <>
-      <Button className="icon-button" title={t('copy')} aria-label={t('copy')} onClick={() => void bridge.writeClipboard(serializeProxyUri(node))
-        .then(() => setNotice({ key: 'copied' }), () => { setActions(undefined); setShare(serializeProxyUri(node)) })}><Copy /></Button>
-      <Button className="icon-button" title={t('actions')} aria-label={t('actions') + ' · ' + node.name} onClick={() => setActions(node)}><Ellipsis /></Button>
-    </>
-  }
-
   return <>
     <PageTitle title={t('nodes')}>
       <div className="qr-menu-wrap" ref={qrMenuRef}>
@@ -349,7 +384,7 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
       <div className="group-tabs" ref={groupTabsRef} role="group" aria-label={t('group')}>
         {groupTab('', t('all'), state.nodes.length)}
         {state.groups.map((item) => {
-          const count = state.nodes.filter((node) => node.groupId === item.id).length
+          const count = groupCounts.get(item.id) ?? 0
           return groupTab(item.id, groupName(item, t('manual')), count)
         })}
       </div>
@@ -450,30 +485,9 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
           <th>{t('speed')}</th>
           <th>{t('actions')}</th>
         </tr></thead>
-        <tbody>{visible.map((node) => <tr key={node.id} className={selected.has(node.id) ? 'selected-row' : ''}>
-          <td className="checkbox-cell">
-            <input type="checkbox" checked={selected.has(node.id)} aria-label={t('selected') + ' · ' + node.name}
-              onChange={(event) => {
-                const enabled = event.target.checked
-                setSelected((current) => {
-                  const next = new Set(current)
-                  if (enabled) next.add(node.id)
-                  else next.delete(node.id)
-                  return next
-                })
-              }} />
-          </td>
-          <td className="node-name"><strong>{node.name}</strong><small>{node.server}:{node.port}</small></td>
-          <td className="node-protocol"><span className="protocol">{node.protocol}</span></td>
-          <td className="node-metric" data-label={t('realDelay')}><Latency value={node.metrics?.realDelayMs} /></td>
-          <td className="node-metric" data-label={t('speed')}><Speed value={node.metrics?.speedMbps} /></td>
-          <td className="node-row-actions"><div className="toolbar">
-            {status.running && active?.id === node.id
-              ? <span className="pill good">{t('active')}</span>
-              : <Button className="pill-btn" disabled={busy} onClick={() => void prism.connect(node)}>{t('connect')}</Button>}
-            {rowActions(node)}
-          </div></td>
-        </tr>)}</tbody>
+        <tbody>{visible.map((node) => <NodeRow key={node.id} node={node} t={t}
+          selected={selected.has(node.id)} active={status.running && active?.id === node.id} busy={busy}
+          select={select} connect={prism.connect} copy={copy} actions={setActions} />)}</tbody>
       </table></div> : <Empty title={t('noNodes')}>
         {!state.nodes.length && <p className="muted">{t('emptyNodes')}</p>}
         {!state.nodes.length && platform === 'browser' && <Button className="primary pill-btn" onClick={demo}>{t('demoNodes')}</Button>}

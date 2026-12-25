@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import type { AppSettings, CoreStatus, LogEntry, SingBoxConfigOptions } from '@prismflow/core';
+import { proxyOutboundTag, type AppSettings, type CoreStatus, type LogEntry, type SingBoxConfigOptions } from '@prismflow/core';
+import type { ActiveCore } from './powerRecovery';
 import { isMissing } from './stateStore';
 
 export interface ClashEndpoint { port: number; secret?: string }
@@ -37,6 +38,21 @@ export function extractClashEndpoint(configJson: string): ClashEndpoint | undefi
   }
   if (api.secret !== undefined && typeof api.secret !== 'string') throw new Error('Invalid Clash API secret');
   return { port, secret: api.secret };
+}
+
+// Reconcile the original configuration only on cold recovery, off the hot-switch path.
+export function configForRestart({ config, nodeId, settings }: ActiveCore): string {
+  const parsed = JSON.parse(config) as {
+    outbounds?: Array<{ type?: string; tag?: string; outbounds?: string[]; default?: string }>;
+    experimental?: { clash_api?: { default_mode?: string } };
+  };
+  const selector = parsed.outbounds?.find(({ type, tag }) => type === 'selector' && tag === 'proxy');
+  const selected = proxyOutboundTag(nodeId);
+  if (selector?.outbounds?.includes(selected)) selector.default = selected;
+  const api = parsed.experimental?.clash_api;
+  const mode = settings.routingMode;
+  if (api?.default_mode) api.default_mode = mode[0].toUpperCase() + mode.slice(1);
+  return JSON.stringify(parsed);
 }
 
 export function withRuntimeCache(configJson: string, runtime: string): string {
@@ -168,6 +184,17 @@ export async function waitForCore(
   }
 }
 
+async function versionOutput(executable: string, runtime: string): Promise<string> {
+  const { stdout } = await promisify(execFile)(executable, ['version'], { cwd: runtime, windowsHide: true, timeout: 5000 });
+  return stdout;
+}
+
+interface CoreIO {
+  launchCore: typeof launchCore;
+  portReady: typeof portReady;
+  versionOutput?: typeof versionOutput;
+}
+
 export class CoreProcessManager {
   private process?: RunningCore;
   private status: CoreStatus = { running: false };
@@ -177,7 +204,7 @@ export class CoreProcessManager {
   constructor(
     private readonly executable: string, private readonly runtime: string, private readonly onLog: LogListener,
     private readonly onExit: (status: CoreStatus) => void,
-    private readonly io = { launchCore, portReady },
+    private readonly io: CoreIO = { launchCore, portReady },
   ) {}
 
   get clashEndpoint(): ClashEndpoint | undefined { return this.endpoint; }
@@ -186,9 +213,17 @@ export class CoreProcessManager {
     return { ...this.status, coreVersion: this.version };
   }
 
+  setActiveNodeId(nodeId: string): void {
+    if (this.status.running) this.status.nodeId = nodeId;
+  }
+
   async getCoreVersion(): Promise<string | null> {
+    return this.version ?? this.refreshCoreVersion();
+  }
+
+  async refreshCoreVersion(): Promise<string | null> {
     try {
-      const { stdout } = await promisify(execFile)(this.executable, ['version'], { cwd: this.runtime, windowsHide: true, timeout: 5000 });
+      const stdout = await (this.io.versionOutput ?? versionOutput)(this.executable, this.runtime);
       this.version = /\bsing-box version\s+v?(\d+\.\d+\.\d+(?:[-+][\w.+-]+)?)/i.exec(stdout)?.[1];
       return this.version ?? null;
     } catch (error) {

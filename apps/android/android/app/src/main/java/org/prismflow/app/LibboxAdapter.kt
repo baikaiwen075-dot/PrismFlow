@@ -10,9 +10,11 @@ import android.os.Build
 import java.io.Closeable
 import java.io.File
 import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Method
 import java.lang.reflect.Proxy
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.util.concurrent.ConcurrentHashMap
 
 private fun NetworkCapabilities.physicalProfile(): PhysicalProfile? {
     if (hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
@@ -91,9 +93,15 @@ internal object LibboxAdapter {
         }
     }
 
-    internal fun Any.call(name: String, vararg args: Any): Any? =
-        javaClass.methods.first { it.name.equals(name, ignoreCase = true) && it.parameterCount == args.size }
-            .invoke(this, *args)
+    private val methodCache = ConcurrentHashMap<String, Method>()
+
+    internal fun Any.call(name: String, vararg args: Any): Any? {
+        val key = "${javaClass.name}#${name.lowercase()}#${args.size}"
+        val method = methodCache.computeIfAbsent(key) {
+            javaClass.methods.first { it.name.equals(name, ignoreCase = true) && it.parameterCount == args.size }
+        }
+        return method.invoke(this, *args)
+    }
 
     private fun type(name: String): Class<*> = Class.forName("$namespace.$name")
 

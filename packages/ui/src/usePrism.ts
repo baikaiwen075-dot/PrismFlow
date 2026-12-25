@@ -1,11 +1,12 @@
-import { buildSingBoxConfig, createInitialState, filterNodes, MANUAL_GROUP_ID, normalizePersistedState, parseSubscriptionContent, parseSubscriptionUserInfo,
-  serializeProxyUri, type AppSettings, type CoreStatus, type LogEntry, type PersistedState,
+import { buildSingBoxConfig, createInitialState, filterNodes, MANUAL_GROUP_ID, normalizePersistedState, parseSubscriptionContent, parseSubscriptionUserInfo, proxyOutboundTag,
+  serializeProxyUri, type AppSettings, type CoreStatus, type PersistedState,
   type PlatformInfo, type ProxyNode, type RoutingRule, type ScenarioRule, type SubscriptionGroup, type UpdateProgressEvent } from '@prismflow/core'
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { mergeRestoredState } from './backup'
 import { getPrismBridge } from './bridge'
 import { type Message, translate } from './i18n'
-import { emptyTraffic, id } from './model'
+import { id } from './model'
+import { createTelemetryStore } from './telemetryStore'
 
 export class UiError extends Error {
   constructor(readonly key: Message) { super(key) }
@@ -14,7 +15,7 @@ export class UiError extends Error {
 const coreSettingKeys = [
   'mixedPort', 'clashApiPort', 'allowLan', 'routingMode', 'bypassLan', 'bypassChina', 'blockAds',
   'blockWebRtcStun', 'blockQuic', 'ruleSetSource', 'ruleSetUpdateInterval', 'ruleSetMirrorPrefix', 'ruleSetUrlTestInterval',
-  'chinaRuleSetUrls', 'adRuleSetUrls', 'systemProxyMode', 'tunEnabled', 'tunStack', 'tunMtu', 'androidTunMtu', 'ipv6Enabled',
+  'chinaRuleSetUrls', 'adRuleSetUrls', 'tunEnabled', 'tunStack', 'tunMtu', 'androidTunMtu', 'ipv6Enabled',
   'hysteria2DefaultUpMbps', 'hysteria2DefaultDownMbps', 'dnsRemote', 'dnsDirect', 'fakeIpEnabled', 'perAppProxy',
 ] as const satisfies readonly (keyof AppSettings)[]
 
@@ -45,6 +46,11 @@ function usesTargets(state: PersistedState, nodeIds: ReadonlySet<string>, groupI
   ))
 }
 
+export function sameCoreStatus(a: CoreStatus, b: CoreStatus): boolean {
+  return a.running === b.running && a.connecting === b.connecting && a.nodeId === b.nodeId
+    && a.coreVersion === b.coreVersion && a.startedAt === b.startedAt && a.error === b.error
+}
+
 export function usePrismController() {
   const [bridge] = useState(getPrismBridge)
   const [state, setState] = useState(createInitialState)
@@ -55,8 +61,7 @@ export function usePrismController() {
   const [ready, setReady] = useState(false)
   const [loadError, setLoadError] = useState(false)
   const [busy, setBusy] = useState(false)
-  const [history, setHistory] = useState<(typeof emptyTraffic)[]>([])
-  const [logs, setLogs] = useState<LogEntry[]>([])
+  const [telemetryStore] = useState(() => createTelemetryStore())
   const [notice, setNotice] = useState<{ key: Message; detail?: string; error?: boolean }>()
   const pendingSaves = useRef<Promise<void>>(Promise.resolve())
   const operationQueue = useRef<Promise<void>>(Promise.resolve())
@@ -67,7 +72,7 @@ export function usePrismController() {
   const [coreUpdateProgress, setCoreUpdateProgress] = useState<UpdateProgressEvent>()
   const subscriptions = useRef(new Set<string>())
   const autoAttempts = useRef(new Map<string, number>())
-  const t = translate(state.settings.language)
+  const t = useMemo(() => translate(state.settings.language), [state.settings.language])
 
   const report = useCallback((error: unknown) => {
     if (error instanceof UiError) {
@@ -96,11 +101,20 @@ export function usePrismController() {
     setNotice({ key: 'failed', detail: clean ? clean.slice(0, 120) : undefined, error: true })
   }, [])
 
-  const refreshStatus = useCallback(async () => {
-    const next = await bridge.getCoreStatus()
+  const receiveStatus = useCallback((next: CoreStatus) => {
+    const previous = statusRef.current
+    if (sameCoreStatus(previous, next)) return
+    if (previous.running && (!next.running || next.startedAt !== previous.startedAt)) telemetryStore.resetTraffic()
     statusRef.current = next
     setStatus(next)
-  }, [bridge])
+  }, [telemetryStore])
+
+  const refreshStatus = useCallback(async () => {
+    const previous = statusRef.current
+    const next = await bridge.getCoreStatus()
+    // A newer push can arrive while the request is in flight.
+    if (statusRef.current === previous) receiveStatus(next)
+  }, [bridge, receiveStatus])
 
   const initialize = useCallback(async () => {
     setLoadError(false)
@@ -116,17 +130,38 @@ export function usePrismController() {
 
   useEffect(() => { void initialize() }, [initialize])
   useEffect(() => {
-    const offTraffic = bridge.onTraffic((traffic) => setHistory((current) => [...current.slice(-59), traffic]))
-    const offLogs = bridge.onLog((entry) => setLogs((current) => [...current.slice(-499), entry]))
+    if (!ready || !bridge.getTelemetrySnapshot) return
+    let active = true
+    void bridge.getTelemetrySnapshot().then((snapshot) => {
+      if (active) telemetryStore.hydrate(snapshot)
+    }).catch(() => {})
+    return () => { active = false }
+  }, [bridge, ready, telemetryStore])
+
+  useEffect(() => {
+    const offTraffic = bridge.onTraffic(telemetryStore.pushTraffic)
+    const offLogs = bridge.onLog(telemetryStore.pushLog)
+    const offStatus = bridge.onStatusChange?.(receiveStatus)
+    const offState = bridge.onStateChange?.((next) => {
+      stateRef.current = normalizePersistedState(next)
+      setState(stateRef.current)
+    })
     const offUpdate = bridge.onUpdateProgress?.((event) => {
       if (event.target === 'app') setAppUpdateProgress(event)
       else if (event.target === 'core') setCoreUpdateProgress(event)
     })
-    const poll = window.setInterval(() => {
+    const poll = bridge.onStatusChange ? undefined : window.setInterval(() => {
       if (!operation.current) void refreshStatus().catch(() => {})
     }, 2500)
-    return () => { offTraffic(); offLogs(); offUpdate?.(); window.clearInterval(poll) }
-  }, [bridge, refreshStatus])
+    return () => {
+      offTraffic()
+      offLogs()
+      offUpdate?.()
+      offStatus?.()
+      offState?.()
+      if (poll !== undefined) window.clearInterval(poll)
+    }
+  }, [bridge, receiveStatus, refreshStatus, telemetryStore])
 
   useEffect(() => {
     const { theme } = state.settings
@@ -152,15 +187,25 @@ export function usePrismController() {
     return () => window.clearTimeout(timeout)
   }, [notice])
 
-  const commit = useCallback((change: (current: PersistedState) => PersistedState) => {
+  const commitLocal = useCallback((change: (current: PersistedState) => PersistedState) => {
     const next = change(stateRef.current)
-    if (next === stateRef.current) return
+    if (next === stateRef.current) return false
     stateRef.current = next
     setState(next)
+    return true
+  }, [])
+
+  const persistState = useCallback(() => {
+    const next = stateRef.current
     pendingSaves.current = pendingSaves.current.then(() => bridge.saveState(next)).catch(() => {
       setNotice({ key: 'saveFailed', error: true })
     })
+    return pendingSaves.current
   }, [bridge])
+
+  const commit = useCallback((change: (current: PersistedState) => PersistedState) => {
+    if (commitLocal(change)) void persistState()
+  }, [commitLocal, persistState])
 
   const run = useCallback(async (work: () => Promise<void>): Promise<boolean> => {
     if (operation.current) return false
@@ -199,31 +244,39 @@ export function usePrismController() {
   const configure = useCallback(async (node: ProxyNode, current: PersistedState) => {
     const { settings, rules, nodes, groups, scenarios } = current
     const native = platform.platform === 'browser' ? undefined : platform.platform
-    const detectedVersion = native === 'windows'
+    const detectedVersion = native === 'windows' && !statusRef.current.coreVersion
       ? await bridge.getCoreVersion().catch(() => statusRef.current.coreVersion ?? null)
       : statusRef.current.coreVersion
     const version = /\b(?:v)?(\d+)\.(\d+)/.exec(detectedVersion ?? statusRef.current.coreVersion ?? '')
     const modern = version && (Number(version[1]) > 1 || (Number(version[1]) === 1 && Number(version[2]) >= 13))
     const runtimeSettings = native === 'android' ? { ...settings, tunEnabled: true } : settings
     const config = JSON.stringify(buildSingBoxConfig({ node, settings: runtimeSettings, rules, nodes, groups, scenarios, platform: native,
-      schema: modern ? 'modern' : '1.11', clashApiSecret: id() + id() }))
+      schema: modern ? 'modern' : '1.11', hotSwitch: true, clashApiSecret: id() + id() }))
     if (statusRef.current.running) await bridge.restartProxy(node.id, config, settings)
     else await bridge.startProxy(node.id, config, settings)
   }, [bridge, platform.platform])
 
-  const connect = (node: ProxyNode) => run(async () => {
+  const connect = useCallback((node: ProxyNode) => run(async () => {
     const current = stateRef.current
     if (!current.nodes.some(({ id }) => id === node.id)) return
-    statusRef.current = { ...statusRef.current, connecting: true, nodeId: node.id }
-    setStatus(statusRef.current)
-    setHistory([])
-    await configure(node, current)
+    let switched = false
+    if (statusRef.current.running && bridge.selectNode) {
+      try { switched = await bridge.selectNode(node.id, proxyOutboundTag(node.id)) }
+      catch { /* An older bridge may reject the method. Restart below. */ }
+    }
+    if (switched) {
+      receiveStatus({ ...statusRef.current, connecting: false, nodeId: node.id })
+    } else {
+      receiveStatus({ ...statusRef.current, connecting: true, nodeId: node.id })
+      telemetryStore.resetTraffic()
+      await configure(node, current)
+    }
     if (!stateRef.current.nodes.some(({ id }) => id === node.id)) {
       await bridge.stopProxy()
       return
     }
     commit((latest) => latest.nodes.some(({ id }) => id === node.id) ? { ...latest, activeNodeId: node.id } : latest)
-  })
+  }), [bridge, commit, configure, receiveStatus, run, telemetryStore])
 
   const changeSettings = async (patch: Partial<AppSettings>) => {
     const current = stateRef.current
@@ -231,23 +284,33 @@ export function usePrismController() {
     const changed = (key: keyof AppSettings) => JSON.stringify(settings[key]) !== JSON.stringify(current.settings[key])
     const changedKeys = (Object.keys(patch) as (keyof AppSettings)[]).filter(changed)
     if (!changedKeys.length) return true
-    if (!coreSettingKeys.some(changed)) {
+    const coreChanges = coreSettingKeys.filter((key) => changedKeys.includes(key))
+    const supportsSystemProxy = ['browser', 'windows'].includes(platform.platform)
+    const proxyChanged = supportsSystemProxy && changedKeys.includes('systemProxyMode')
+    const applyProxy = () => bridge.setSystemProxy(settings.systemProxyMode, '127.0.0.1', settings.mixedPort)
+    if (!coreChanges.length && !proxyChanged) {
       commit((latest) => ({ ...latest, settings: { ...latest.settings, ...patch } }))
       return true
     }
     return run(async () => {
-      // A tray action or wake restart can change the live connection between status polls.
-      if (platform.platform === 'windows') await refreshStatus()
+      if (coreChanges.length && platform.platform === 'windows' && !bridge.onStatusChange) await refreshStatus()
       const node = current.nodes.find(({ id }) => id === statusRef.current.nodeId)
-      if (changed('perAppProxy') && ['browser', 'android'].includes(platform.platform)) {
+      if (coreChanges.includes('perAppProxy') && ['browser', 'android'].includes(platform.platform)) {
         await bridge.setPerAppProxy(settings.perAppProxy)
       }
-      if (node && statusRef.current.running) {
+      let switched = false
+      if (statusRef.current.running && coreChanges.length === 1 && coreChanges[0] === 'routingMode' && bridge.setRoutingMode) {
+        try { switched = await bridge.setRoutingMode(settings.routingMode) }
+        catch { /* Fall back to a complete configuration. */ }
+      }
+      if (node && statusRef.current.running && coreChanges.length && !switched) {
         const { mode, packages } = settings.perAppProxy
         if (platform.platform === 'android' && mode === 'include' && packages.length === 0) await bridge.stopProxy()
         else await configure(node, { ...current, settings })
-      } else if (['browser', 'windows'].includes(platform.platform) && (changed('systemProxyMode') || changed('mixedPort'))) {
-        await bridge.setSystemProxy(settings.systemProxyMode, '127.0.0.1', settings.mixedPort)
+        // Windows startCore applies the proxy with the new port.
+        if (platform.platform === 'browser' && (proxyChanged || coreChanges.includes('mixedPort'))) await applyProxy()
+      } else if (proxyChanged || (supportsSystemProxy && coreChanges.includes('mixedPort'))) {
+        await applyProxy()
       }
       commit((latest) => {
         const applied = Object.fromEntries(changedKeys.filter((key) => latest.settings[key] === current.settings[key])
@@ -279,7 +342,7 @@ export function usePrismController() {
     const merged = mergeRestoredState(stateRef.current, next, platform.platform)
     if (statusRef.current.running) await bridge.stopProxy()
     if (platform.platform === 'android') await bridge.setPerAppProxy(merged.settings.perAppProxy).catch(() => {})
-    setHistory([])
+    telemetryStore.resetTraffic()
     commit(() => merged)
   })
 
@@ -474,15 +537,17 @@ export function usePrismController() {
   }
 
   const active = state.nodes.find(({ id }) => id === (status.running || status.connecting ? status.nodeId : state.activeNodeId))
-  const latestTraffic = history.length ? history[history.length - 1] : emptyTraffic
   return {
     bridge, state, platform: platform.platform, status, ready, loadError, initialize, t, busy, active,
-    history, traffic: latestTraffic, logs, clearLogs: () => setLogs([]), notice, setNotice, report,
+    telemetry: telemetryStore, notice, setNotice, report, commitLocal, persistState,
     commit, run, connect, changeRules, changeScenarios, changeSettings, replaceState, saveNode, removeNodes, saveGroups, moveNodesToGroup, deleteGroup,
     updating, fetchSubscription, updateSubscriptions,
     updateWorking, setUpdateWorking, appUpdateProgress, coreUpdateProgress,
     toggle: async () => {
-      if (statusRef.current.running || statusRef.current.connecting) return run(() => bridge.stopProxy())
+      if (statusRef.current.running || statusRef.current.connecting) return run(async () => {
+        await bridge.stopProxy()
+        telemetryStore.resetTraffic()
+      })
       const node = active ?? state.nodes[0]
       return node ? connect(node) : false
     },

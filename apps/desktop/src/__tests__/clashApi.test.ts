@@ -26,6 +26,34 @@ describe('ClashApiClient', () => {
     await expect(new ClashApiClient({ port }).getConnections()).rejects.toThrow('401');
   });
 
+  it('selects encoded proxy groups and patches modes using authenticated JSON requests', async () => {
+    const requests: unknown[] = [];
+    const port = await listen(createServer((req, res) => {
+      if (req.headers.authorization !== 'Bearer mock') { res.writeHead(401).end('Unauthorized'); return; }
+      if (req.headers['content-type'] !== 'application/json') { res.writeHead(415).end(); return; }
+      let body = '';
+      req.setEncoding('utf8').on('data', (chunk: string) => { body += chunk; });
+      req.on('end', () => {
+        requests.push([req.method, req.url, JSON.parse(body)]);
+        res.writeHead(req.method === 'PATCH' ? 204 : 200).end();
+      });
+    }));
+    const client = new ClashApiClient({ port, secret: 'mock' });
+    await client.selectProxy('proxy /?', 'node-1');
+    for (const mode of ['rule', 'direct', 'global'] as const) await client.patchMode(mode);
+    await expect(client.selectProxy(' ', 'node-1')).rejects.toThrow('Invalid proxy');
+    await expect(client.selectProxy('proxy', '')).rejects.toThrow('Invalid proxy');
+    await expect(client.selectProxy('..', 'node-1')).rejects.toThrow('Invalid proxy');
+    await expect(new ClashApiClient({ port }).patchMode('rule')).rejects.toThrow('401');
+    await expect(new ClashApiClient({ port }).selectProxy('proxy', 'node-1')).rejects.toThrow('401');
+    expect(requests).toEqual([
+      ['PUT', '/proxies/proxy%20%2F%3F', { name: 'node-1' }],
+      ['PATCH', '/configs', { mode: 'Rule' }],
+      ['PATCH', '/configs', { mode: 'Direct' }],
+      ['PATCH', '/configs', { mode: 'Global' }],
+    ]);
+  });
+
   it('streams fragmented traffic and logs and stops both subscriptions on abort', async () => {
     const closed: string[] = [];
     const server = createServer((req, res) => {

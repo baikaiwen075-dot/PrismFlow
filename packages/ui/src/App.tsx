@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Activity, Box, CircleAlert, Gauge, GitFork, Layers, PanelLeftClose, PanelLeftOpen, Radio, Settings, X } from 'lucide-react'
 import { PrismContext, usePrism, usePrismController } from './usePrism'
+import { PrismTelemetryContext } from './telemetryStore'
 import { Button, Empty } from './components/ui'
 import { ConnectButton, ModeSwitch, PlatformSwitches } from './components/ProxyControls'
 import { DashboardView } from './views/DashboardView'
@@ -88,7 +89,7 @@ function Shell() {
       </header>
       <main className="content">
         {page === 'dashboard' && <DashboardView openNodes={() => go('nodes')} />}
-        <div hidden={page !== 'nodes'}><NodesView isActiveView={page === 'nodes'} /></div>
+        <NodesView isActiveView={page === 'nodes'} />
         {page === 'subscriptions' && <SubscriptionsView />}
         {page === 'rules' && <RulesView />}
         {page === 'monitor' && <MonitorView />}
@@ -111,5 +112,7 @@ function Shell() {
 
 export function App() {
   const controller = usePrismController()
-  return <PrismContext.Provider value={controller}><Shell /></PrismContext.Provider>
+  return <PrismContext.Provider value={controller}>
+    <PrismTelemetryContext.Provider value={controller.telemetry}><Shell /></PrismTelemetryContext.Provider>
+  </PrismContext.Provider>
 }

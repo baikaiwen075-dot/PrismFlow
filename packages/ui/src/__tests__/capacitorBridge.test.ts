@@ -1,6 +1,34 @@
-import { createDefaultSettings, parseProxyUris, type ProxyNode, type TestBatchProgress } from '@prismflow/core'
+import { createDefaultSettings, parseProxyUris, type CoreStatus, type ProxyNode, type TestBatchProgress } from '@prismflow/core'
 import { describe, expect, it, vi } from 'vitest'
 import { createCapacitorBridge } from '../bridge/capacitorBridge'
+
+it('forwards hot switches, boolean fallbacks and removable status pushes', async () => {
+  let emit!: (status: CoreStatus) => void
+  const remove = vi.fn(async () => {})
+  const selectNode = vi.fn(async () => ({ switched: true }))
+  const setRoutingMode = vi.fn(async () => ({ switched: false }))
+  const bridge = createCapacitorBridge({
+    addListener: (event: string, callback: typeof emit) => {
+      expect(event).toBe('statusChange')
+      emit = callback
+      return Promise.resolve({ remove })
+    },
+    selectNode, setRoutingMode,
+  } as never)
+  const listener = vi.fn()
+  const off = bridge.onStatusChange!(listener)
+  expect(await bridge.selectNode!('example', 'node-123')).toBe(true)
+  expect(selectNode).toHaveBeenCalledWith({ nodeId: 'example', outboundTag: 'node-123' })
+  expect(await bridge.setRoutingMode!('direct')).toBe(false)
+  expect(setRoutingMode).toHaveBeenCalledWith({ mode: 'direct' })
+  emit({ running: true, nodeId: 'example' })
+  expect(listener).toHaveBeenCalledWith({ running: true, nodeId: 'example' })
+  off()
+  emit({ running: false })
+  await Promise.resolve()
+  expect(listener).toHaveBeenCalledTimes(1)
+  expect(remove).toHaveBeenCalledTimes(1)
+})
 
 describe('createCapacitorBridge probe batching', () => {
   it('groups valid nodes into single-libbox batches and reports skipped nodes cleanly', async () => {

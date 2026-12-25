@@ -1,9 +1,9 @@
 import { createServer } from 'node:net';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { createDefaultSettings } from '@prismflow/core';
+import { createDefaultSettings, proxyOutboundTag } from '@prismflow/core';
 import { describe, expect, it, vi } from 'vitest';
-import { CoreProcessManager, extractClashEndpoint, launchCore, parseCoreLog, probeSchema, withRuntimeCache } from '../main/services/coreProcess';
+import { CoreProcessManager, configForRestart, extractClashEndpoint, launchCore, parseCoreLog, probeSchema, withRuntimeCache } from '../main/services/coreProcess';
 import { temporaryDirectory } from './fixtures';
 
 function fakeChild() {
@@ -16,8 +16,9 @@ function lifecycle() {
   const onExit = vi.fn();
   const launch = vi.fn<typeof launchCore>();
   const portReady = vi.fn(async () => false);
-  const manager = new CoreProcessManager('mock.exe', 'mock', vi.fn(), onExit, { launchCore: launch, portReady });
-  return { manager, onExit, launch, portReady, settings: createDefaultSettings() };
+  const versionOutput = vi.fn<() => Promise<string>>();
+  const manager = new CoreProcessManager('mock.exe', 'mock', vi.fn(), onExit, { launchCore: launch, portReady, versionOutput });
+  return { manager, onExit, launch, portReady, versionOutput, settings: createDefaultSettings() };
 }
 
 describe('core process', () => {
@@ -34,6 +35,59 @@ describe('core process', () => {
       .toMatchObject({ level: 'warn', message: 'sample' });
     expect(probeSchema('1.12.3')).toBe('1.11');
     expect(probeSchema('1.13.0-beta.1')).toBe('modern');
+  });
+
+  it('caches successful version checks and refreshes the cache after binary replacement or recovery', async () => {
+    const { manager, versionOutput } = lifecycle();
+    versionOutput.mockRejectedValueOnce(Object.assign(new Error('missing'), { code: 'ENOENT' }))
+      .mockResolvedValueOnce('sing-box version 1.11.15')
+      .mockResolvedValueOnce('sing-box version v1.14.0')
+      .mockResolvedValueOnce('invalid')
+      .mockResolvedValueOnce('sing-box version 1.11.15');
+    expect(await manager.getCoreVersion()).toBeNull();
+    expect(await manager.getCoreVersion()).toBe('1.11.15');
+    expect(await manager.getCoreVersion()).toBe('1.11.15');
+    expect(versionOutput).toHaveBeenCalledTimes(2);
+    expect(await manager.refreshCoreVersion()).toBe('1.14.0');
+    expect(await manager.getCoreVersion()).toBe('1.14.0');
+    expect(manager.getCoreStatus().coreVersion).toBe('1.14.0');
+    expect(versionOutput).toHaveBeenCalledTimes(3);
+    expect(await manager.refreshCoreVersion()).toBeNull();
+    expect(manager.getCoreStatus().coreVersion).toBeUndefined();
+    expect(await manager.getCoreVersion()).toBe('1.11.15');
+  });
+
+  it('changes the active node only while running and preserves the core lifetime', async () => {
+    const { manager, launch, portReady, settings } = lifecycle();
+    manager.setActiveNodeId('offline');
+    expect(manager.getCoreStatus().nodeId).toBeUndefined();
+    const running = fakeChild();
+    launch.mockResolvedValueOnce(running);
+    portReady.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    await manager.startProxy('first', '{}', settings);
+    const before = manager.getCoreStatus();
+    manager.setActiveNodeId('second');
+    expect(manager.getCoreStatus()).toEqual({ ...before, nodeId: 'second' });
+    expect(launch).toHaveBeenCalledOnce();
+    expect(running.stop).not.toHaveBeenCalled();
+    await manager.stopProxy();
+    manager.setActiveNodeId('offline');
+    expect(manager.getCoreStatus().nodeId).toBeUndefined();
+  });
+
+  it('restores hot selection and routing mode when recovering from the original configuration', () => {
+    const tags = ['first', 'second'].map(proxyOutboundTag);
+    const config = JSON.stringify({
+      outbounds: [{ type: 'selector', tag: 'proxy', outbounds: tags, default: tags[0] }],
+      experimental: { clash_api: { default_mode: 'Rule' } },
+    });
+    const settings = createDefaultSettings();
+    settings.routingMode = 'global';
+    expect(JSON.parse(configForRestart({ config, nodeId: 'second', settings }))).toEqual({
+      outbounds: [{ type: 'selector', tag: 'proxy', outbounds: tags, default: tags[1] }],
+      experimental: { clash_api: { default_mode: 'Global' } },
+    });
+    expect(JSON.parse(configForRestart({ config, nodeId: 'missing', settings })).outbounds[0].default).toBe(tags[0]);
   });
 
   it('sets a persistent cache path only when an enabled cache has no path', () => {

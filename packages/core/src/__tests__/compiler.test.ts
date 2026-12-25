@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { CHINA_DIRECT_FALLBACK_DOMAINS, GOOGLE_PROXY_DOMAINS } from '../index.js';
+import { CHINA_DIRECT_FALLBACK_DOMAINS, extractHotSwitchMeta, GOOGLE_PROXY_DOMAINS, proxyOutboundTag } from '../index.js';
 import { createDefaultScenarioRules, createDefaultSettings, createInitialState, normalizePersistedState } from '../defaults.js';
 import {
   buildOutboundFromNode, buildProbeBatchConfig, buildSingBoxConfig, SingBoxAdapter,
@@ -293,6 +293,17 @@ it.skipIf(!configuredSingBox && !hasSingBox114).each([
   }))],
   ['multi-node routing', () => buildSingBoxConfig(multiNodeOptions())],
   ['all nine live protocols', () => buildSingBoxConfig(allProtocolOptions())],
+  ['hot selector with all nine protocols', () => buildSingBoxConfig({ ...allProtocolOptions(), hotSwitch: true })],
+  ...(['rule', 'global', 'direct'] as const).map((routingMode) => [
+    `hot multi-node scenarios in ${routingMode} mode`, () => {
+      const options = multiNodeOptions();
+      return buildSingBoxConfig({ ...options, hotSwitch: true, settings: { ...options.settings, routingMode } });
+    },
+  ] as const),
+  ['hot multi-node scenarios with FakeIP', () => {
+    const options = multiNodeOptions();
+    return buildSingBoxConfig({ ...options, hotSwitch: true, settings: { ...options.settings, fakeIpEnabled: true } });
+  }],
   ['all nine probe protocols', () => {
     const { nodes, schema, settings } = allProtocolOptions();
     const { hysteria2DefaultUpMbps, hysteria2DefaultDownMbps } = settings;
@@ -506,13 +517,189 @@ describe('buildOutboundFromNode', () => {
   });
 });
 
+describe('Clash selector metadata', () => {
+  it('hashes even arbitrary Unicode IDs into deterministic safe FNV-1a tags', () => {
+    expect(proxyOutboundTag('hello')).toBe('node-a430d84680aabd0b');
+    const id = ' /#🧪/示例';
+    expect(proxyOutboundTag(id)).toMatch(/^node-[a-f0-9]{1,16}$/);
+    expect(proxyOutboundTag(id)).toBe(proxyOutboundTag(id));
+    expect(proxyOutboundTag(id)).not.toBe(proxyOutboundTag(id + '2'));
+  });
+
+  it.each([
+    ['rule', true, ['rule', 'global', 'direct']],
+    ['global', true, ['global', 'direct']],
+    ['direct', true, ['direct']],
+    ['rule', false, []],
+    ['global', false, []],
+    ['direct', false, ['direct']],
+  ] as const)('limits %s mode switches to compiled routes (hotSwitch=%s)', (routingMode, hotSwitch, expected) => {
+    const config = buildSingBoxConfig(configOptions({ routingMode }, { hotSwitch }));
+    expect(extractHotSwitchMeta(JSON.stringify(config))).toEqual({
+      selectorTags: new Set(hotSwitch ? [proxyOutboundTag(proxy.id)] : []),
+      modes: new Set(expected),
+    });
+    if (routingMode === 'direct') {
+      expect(config.route).toHaveProperty('final', 'direct');
+      expect(config.dns).toHaveProperty('final', 'dns-direct');
+      expect(JSON.stringify(config)).not.toContain('clash_mode');
+    }
+  });
+
+  it('fails closed for malformed configs and ignores unrelated groups or missing modes', () => {
+    for (const text of ['{', 'null', '[]', '{"outbounds":{},"route":{"rules":42}}']) {
+      expect(extractHotSwitchMeta(text)).toEqual({ selectorTags: new Set(), modes: new Set() });
+    }
+    const mixed = {
+      outbounds: [
+        null, { type: 'selector', tag: 'other', outbounds: ['invalid'] },
+        { type: 'urltest', tag: 'proxy', outbounds: ['invalid'] },
+        { type: 'selector', tag: 'proxy', outbounds: [null, 5, 'tag', 'tag'] },
+      ],
+      route: { rules: [null, { clash_mode: 'Global' }] },
+      experimental: { clash_api: { default_mode: 'Rule' } },
+    };
+    expect(extractHotSwitchMeta(JSON.stringify(mixed))).toEqual({ selectorTags: new Set(['tag']), modes: new Set() });
+  });
+});
+
+describe.each(['1.11', 'modern'] as const)('hot switching (%s)', (schema) => {
+  const modern = schema === 'modern';
+  const hot = { schema, hotSwitch: true };
+  const activeTag = proxyOutboundTag(proxy.id);
+  const blocked = modern ? { action: 'reject' } : { action: 'route', outbound: 'block' };
+  const hijack = modern ? { action: 'hijack-dns' } : { action: 'route', outbound: 'dns-out' };
+
+  it.each([
+    [true, true], [false, true], [true, false], [false, false],
+  ])('orders mode overrides and rule targets with bypassLan=%s, blockQuic=%s', (bypassLan, blockQuic) => {
+    const config = buildSingBoxConfig(configOptions({ bypassLan, blockQuic, tunEnabled: true }, {
+      ...hot, rules: [rule('custom')], scenarios: [scenario('site')],
+    }));
+    const quic = { protocol: 'quic', ...blocked };
+    expect(config.route).toHaveProperty('rules', [
+      { action: 'sniff' }, { protocol: 'dns', ...hijack }, { port: 53, ...hijack },
+      { clash_mode: 'Direct', action: 'route', outbound: 'direct' },
+      { protocol: 'stun', ...blocked },
+      { network: 'udp', port: [3478, 5349, 19302], ...blocked },
+      ...(bypassLan ? [
+        expect.objectContaining({ domain: ['localhost'], outbound: 'direct' }),
+        { ip_is_private: true, action: 'route', outbound: 'direct' },
+      ] : []),
+      ...(blockQuic ? [{ clash_mode: 'Global', ...quic }] : []),
+      { clash_mode: 'Global', action: 'route', outbound: 'proxy' },
+      { domain: ['custom.example'], action: 'route', outbound: 'direct' },
+      ...(blockQuic ? [{ domain_suffix: ['site.example'], ...quic }] : []),
+      { domain_suffix: ['site.example'], action: 'route', outbound: 'proxy' },
+      ...(blockQuic ? [quic] : []),
+    ]);
+    expect(config.route).toHaveProperty('final', 'proxy');
+    expect(config.dns).toHaveProperty('servers.0.detour', 'proxy');
+  });
+
+  it.each([false, true])('preserves local DNS, AAAA filtering and Global fallback with FakeIP=%s', (fakeIpEnabled) => {
+    const config = buildSingBoxConfig(configOptions({
+      fakeIpEnabled, bypassChina: true, chinaRuleSetUrls: [],
+    }, { ...hot, rules: [rule('custom')] }));
+    const ruleMode = fakeIpEnabled ? { clash_mode: 'Rule' } : {};
+    expect(config.dns).toHaveProperty('rules', [
+      ...(!modern ? [{ outbound: 'any', action: 'route', server: 'dns-direct' }] : []),
+      expect.objectContaining({ domain: ['localhost'], server: 'dns-local' }),
+      modern ? { query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' }
+        : { query_type: ['AAAA'], action: 'route', server: 'dns-no-aaaa' },
+      { clash_mode: 'Direct', action: 'route', server: 'dns-direct' },
+      ...(!fakeIpEnabled ? [{ clash_mode: 'Global', action: 'route', server: 'dns-remote' }] : []),
+      { ...ruleMode, domain: ['custom.example'], action: 'route', server: 'dns-direct' },
+      { ...ruleMode, ...googleDns }, { ...ruleMode, ...fallbackDns },
+      ...(fakeIpEnabled ? [{ query_type: ['A'], action: 'route', server: 'dns-fakeip' }] : []),
+    ]);
+    expect(config.dns).toHaveProperty('final', 'dns-remote');
+  });
+
+  it('reuses a single tag per node across the selector, groups, rules and scenarios', () => {
+    const secondary = { ...proxy, id: 'secondary' };
+    const secondaryTag = proxyOutboundTag(secondary.id);
+    const config = buildSingBoxConfig(configOptions({ blockQuic: false }, {
+      ...hot, nodes: [secondary, proxy, secondary, proxy],
+      rules: [rule('active', { action: 'proxy', targetNodeId: proxy.id })],
+      scenarios: [
+        scenario('pinned', { target: { type: 'node', nodeId: secondary.id } }),
+        scenario('members', { target: { type: 'group', groupId: proxy.groupId } }),
+      ],
+    }));
+    const outbounds = config.outbounds as { type: string; tag: string }[];
+    expect(outbounds[0]).toEqual({
+      type: 'selector', tag: 'proxy', outbounds: [activeTag, secondaryTag], default: activeTag,
+    });
+    expect(outbounds.find(({ type }) => type === 'urltest')).toMatchObject({ outbounds: [secondaryTag, activeTag] });
+    expect(new Set(outbounds.map(({ tag }) => tag)).size).toBe(outbounds.length);
+    expect(config.route).toHaveProperty('rules', expect.arrayContaining([
+      { domain: ['active.example'], action: 'route', outbound: activeTag },
+      { domain_suffix: ['pinned.example'], action: 'route', outbound: secondaryTag },
+    ]));
+  });
+
+  it('skips unused WireGuard peers and invalid nodes, retaining explicit references and all protocols', () => {
+    const options = allProtocolOptions();
+    const unused = { ...wireguard, id: 'unused', privateKey: Buffer.alloc(32, 1).toString('base64'),
+      peerPublicKey: Buffer.alloc(32, 2).toString('base64'), preSharedKey: undefined };
+    const config = buildSingBoxConfig({
+      ...options, ...hot,
+      nodes: [...options.nodes, unused, { ...proxy, id: 'invalid', port: 0 }],
+      rules: [rule('unused', { enabled: false, action: 'proxy', targetNodeId: unused.id })],
+    });
+    const members = options.nodes.map(({ id }) => proxyOutboundTag(id));
+    expect(config).toHaveProperty('outbounds.0.outbounds', members);
+    expect(JSON.stringify(config)).not.toContain(proxyOutboundTag(unused.id));
+    const outbounds = config.outbounds as { tag: string }[];
+    const endpoints = (config.endpoints ?? []) as { tag: string }[];
+    const tags = [...outbounds, ...endpoints].map(({ tag }) => tag);
+    expect(new Set(tags).size).toBe(tags.length);
+    expect(tags).toEqual(expect.arrayContaining(members));
+    expect(config.route).toHaveProperty('rule_set.0.download_detour', 'proxy');
+    const active = buildSingBoxConfig(configOptions({}, { ...hot, node: unused }));
+    expect(active).toHaveProperty('outbounds.0.outbounds', [proxyOutboundTag(unused.id)]);
+  });
+
+  it.each(['192.0.2.53', ' udp://192.0.2.53 ', 'UDP://192.0.2.53', 'tcp://192.0.2.53', 'local'])(
+    'keeps HTTP out of UDP DNS selectors for %s', (dnsRemote) => {
+      const http: ProxyNode = { ...base, id: 'http', protocol: 'http' };
+      const config = buildSingBoxConfig(configOptions({ dnsRemote }, { ...hot, nodes: [http] }));
+      const eligible = dnsRemote.startsWith('tcp:') || dnsRemote === 'local';
+      expect(config).toHaveProperty('outbounds.0.outbounds', eligible ? [activeTag, proxyOutboundTag(http.id)] : [activeTag]);
+      if (!eligible) expect(JSON.stringify(config)).not.toContain(proxyOutboundTag(http.id));
+    },
+  );
+
+  it('caps selector members while prioritizing active and same-group nodes and preserving explicit targets', () => {
+    const others = Array.from({ length: 260 }, (_, i) => ({ ...proxy, id: `candidate-${i}`, groupId: 'other' }));
+    const sibling = { ...proxy, id: 'sibling' };
+    const lastTag = proxyOutboundTag(others[259].id);
+    const config = buildSingBoxConfig(configOptions({}, {
+      ...hot, nodes: [...others, sibling, proxy], rules: [rule('pinned', { action: 'proxy', targetNodeId: others[259].id })],
+    }));
+    expect(config).toHaveProperty('outbounds.0.outbounds', [
+      activeTag, proxyOutboundTag(sibling.id), ...others.slice(0, 254).map(({ id }) => proxyOutboundTag(id)),
+    ]);
+    expect(config.route).toHaveProperty('rules', expect.arrayContaining([
+      { domain: ['pinned.example'], action: 'route', outbound: lastTag },
+    ]));
+    expect(JSON.stringify(config)).not.toContain(proxyOutboundTag(others[254].id));
+  });
+});
+
 describe('buildSingBoxConfig', () => {
+  it('honors an explicit log level', () => {
+    const config = buildSingBoxConfig(configOptions({}, { logLevel: 'debug' }));
+    expect(config.log).toEqual({ level: 'debug', timestamp: true });
+  });
+
   it('builds the baseline runtime, with only local listeners by default', () => {
     const options = configOptions({
       dnsDirect: 'tcp://192.0.2.53', dnsRemote: 'https://dns.example.com/dns-query',
     });
     expect(buildSingBoxConfig(options)).toMatchObject({
-      log: { level: 'info', timestamp: true },
+      log: { level: 'warn', timestamp: true },
       dns: {
         final: 'dns-remote', reverse_mapping: true,
         servers: [

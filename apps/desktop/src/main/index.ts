@@ -5,15 +5,15 @@ import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  buildSingBoxConfig, isValidHttpsUrl,
+  buildSingBoxConfig, extractHotSwitchMeta, isValidHttpsUrl, proxyOutboundTag,
   type AppSettings, type AppUpdateInstallResult, type NativePlatform, type PersistedState, type PrismBridge,
-  type ProxyNode, type SystemProxyMode, type TestBatchProgress,
+  type LogEntry, type ProxyNode, type RoutingMode, type SystemProxyMode, type TestBatchProgress, type TrafficTick,
 } from '@prismflow/core';
 import { batchChannel, channel } from '../ipc';
 import { downloadAndInstallAppUpdate } from './services/appUpdater';
 import { ClashApiClient } from './services/clashApi';
 import { checkCoreUpdate, downloadCore } from './services/coreDownloader';
-import { CoreProcessManager, probeSchema, type LogListener } from './services/coreProcess';
+import { configForRestart, CoreProcessManager, probeSchema, type LogListener } from './services/coreProcess';
 import {
   acquireInstanceLock, buildRelaunchAsAdminCommand, hasElevatedTakeoverFlag, shouldYieldToElevatedInstance,
 } from './services/elevation';
@@ -55,20 +55,30 @@ async function startDesktop(): Promise<void> {
   await runDesktop(userData, systemProxy, windows, currentIsAdmin);
 }
 
+interface DesktopActiveCore extends ActiveCore {
+  hotSwitch: ReturnType<typeof extractHotSwitchMeta>;
+}
+
 async function runDesktop(
   userData: string, systemProxy: WindowsSystemProxy, windows: boolean, currentIsAdmin: boolean,
 ): Promise<void> {
   let window: BrowserWindow | undefined;
+  let hideDestroyTimer: ReturnType<typeof setTimeout> | undefined;
+  let exiting = false;
   let takeoverRequested = false;
   let shutdownReady = false;
   let captureInProgress: Promise<string[]> | undefined;
   let elevationInProgress: Promise<void> | undefined;
   const shutdown = new AbortController();
+  // Electron keeps the process alive when a window-all-closed listener is registered.
+  app.on('window-all-closed', (event?: Electron.Event) => {
+    if (!exiting && !shutdown.signal.aborted) event?.preventDefault();
+  });
   app.on('second-instance', (_event, commandLine, _workingDirectory, additionalData) => {
     if (windows && shouldYieldToElevatedInstance(currentIsAdmin, commandLine, additionalData)) {
       takeoverRequested = true;
       if (shutdownReady) app.quit();
-    } else if (!takeoverRequested) {
+    } else if (!takeoverRequested && shutdownReady) {
       show();
     }
   });
@@ -83,15 +93,17 @@ async function runDesktop(
 
   const platform: NativePlatform = windows ? 'windows' : process.platform === 'darwin' ? 'macos' : 'linux';
   let tray: TrayManager | undefined;
+  let lastTraySignature: string | undefined;
   let saved = await store.load();
   applyNativeTheme(saved.settings.theme);
   let activeSystemProxy: SystemProxyMode = saved.settings.systemProxyMode;
   let activeTun = saved.settings.tunEnabled;
-  let activeCore: ActiveCore | undefined;
+  let activeCore: DesktopActiveCore | undefined;
   let starting: Promise<void> | undefined;
   let telemetry: AbortController | undefined;
   let clash: ClashApiClient | undefined;
-  let exiting = false;
+  const trafficHistory: TrafficTick[] = [];
+  const recentLogs: LogEntry[] = [];
   let downloading = false;
   let appUpdateInProgress: Promise<AppUpdateInstallResult> | undefined;
   let pending = Promise.resolve();
@@ -106,7 +118,15 @@ async function runDesktop(
   const send = (name: string, data: unknown) => {
     if (window && !window.isDestroyed()) window.webContents.send(channel(name), data);
   };
-  const log: LogListener = (entry) => send('log', entry);
+  function isWindowVisible(): boolean {
+    return Boolean(window && !window.isDestroyed() && window.isVisible() && !window.isMinimized());
+  }
+
+  const log: LogListener = (entry) => {
+    recentLogs.push(entry);
+    if (recentLogs.length > 300) recentLogs.shift();
+    if (isWindowVisible()) send('log', entry);
+  };
   const report = (error: unknown) => log({ level: 'error', message: (error as Error).message, timestamp: Date.now() });
 
   const core = new CoreProcessManager(executable, runtime, log, (status) => {
@@ -117,6 +137,7 @@ async function runDesktop(
     // Serialized with proxy writes, independent of long-running downloads on the desktop queue.
     if (windows) void systemProxy.restore().catch(report);
     refreshTray();
+    send('statusChange', core.getCoreStatus());
     report(new Error(status.error));
   });
   const recoveryOptions = {
@@ -152,6 +173,7 @@ async function runDesktop(
     useElectronNet: typeof net.fetch === 'function' ? electronFetch : undefined,
   });
   app.on('before-quit', (event) => {
+    cancelHideDestroyTimer();
     if (exiting) return;
     event.preventDefault();
     if (shutdown.signal.aborted) return;
@@ -173,8 +195,12 @@ async function runDesktop(
   await core.getCoreVersion().catch(report);
   if (shutdown.signal.aborted) return;
 
-  function refreshTray(): void {
+  function refreshTray(force = false): void {
     const status = core.getCoreStatus();
+    const nodeName = saved.nodes.find(({ id }) => id === status.nodeId)?.name;
+    const signature = [status.running, activeSystemProxy, activeTun, saved.settings.routingMode, nodeName ?? '', saved.settings.language].join('|');
+    if (!force && signature === lastTraySignature) return;
+    lastTraySignature = signature;
     const colorState = resolveTrayColorState(status.running, activeSystemProxy, activeTun);
     if (windows && window && !window.isDestroyed()) {
       setWindowStatusIcon(window, colorState);
@@ -184,7 +210,7 @@ async function runDesktop(
       saved.settings.routingMode,
       activeSystemProxy,
       activeTun,
-      saved.nodes.find(({ id }) => id === status.nodeId)?.name,
+      nodeName,
       saved.settings.language,
     );
   }
@@ -194,7 +220,8 @@ async function runDesktop(
     telemetry?.abort();
     telemetry = undefined;
     clash = undefined;
-    if (hadTelemetry) send('traffic', { upBps: 0, downBps: 0, upTotal: 0, downTotal: 0 });
+    trafficHistory.length = 0;
+    if (hadTelemetry && isWindowVisible()) send('traffic', { upBps: 0, downBps: 0, upTotal: 0, downTotal: 0 });
   }
 
   async function applySystemProxy(
@@ -245,7 +272,7 @@ async function runDesktop(
         if (node) {
           effectiveConfig = JSON.stringify(buildSingBoxConfig({
             node, settings, rules: saved.rules, nodes: saved.nodes, groups: saved.groups, scenarios: saved.scenarios,
-            platform, schema: liveSchema, clashApiSecret: randomUUID(),
+            platform, schema: liveSchema, hotSwitch: true, clashApiSecret: randomUUID(),
           }));
         }
       }
@@ -264,13 +291,17 @@ async function runDesktop(
       if (endpoint) {
         clash = new ClashApiClient(endpoint);
         telemetry = new AbortController();
+        const { signal } = telemetry;
         void clash.streamTraffic((tick) => {
+          if (signal.aborted) return;
           if (tick.downBps > 0) networkRecovery?.noteActivity();
-          send('traffic', tick);
-        }, telemetry.signal);
-        void clash.streamLogs(log, telemetry.signal);
+          trafficHistory.push(tick);
+          if (trafficHistory.length > 60) trafficHistory.shift();
+          if (isWindowVisible()) send('traffic', tick);
+        }, signal);
       }
-      activeCore = { nodeId, config: effectiveConfig, settings };
+      activeCore = { nodeId, config: effectiveConfig, settings, hotSwitch: extractHotSwitchMeta(effectiveConfig) };
+      send('statusChange', core.getCoreStatus());
     } catch (error) {
       await stop();
       throw error;
@@ -288,8 +319,34 @@ async function runDesktop(
       if (windows) await systemProxy.restore();
     } finally {
       await core.stopProxy();
+      send('statusChange', core.getCoreStatus());
       refreshTray();
     }
+  }
+
+  // Both switch methods run on the lifecycle queue. An unexpected exit can
+  // still invalidate the selected session while a Clash request is in flight.
+  async function selectNode(nodeId: string, outboundTag: string): Promise<boolean> {
+    const session = activeCore;
+    if (!core.getCoreStatus().running || !clash || !session?.hotSwitch.selectorTags.has(outboundTag) ||
+        outboundTag !== proxyOutboundTag(nodeId)) return false;
+    await clash.selectProxy('proxy', outboundTag);
+    if (activeCore !== session || !core.getCoreStatus().running) return false;
+    core.setActiveNodeId(nodeId);
+    session.nodeId = nodeId;
+    refreshTray();
+    send('statusChange', core.getCoreStatus());
+    return true;
+  }
+
+  async function setRoutingMode(mode: RoutingMode): Promise<boolean> {
+    const session = activeCore;
+    if (!core.getCoreStatus().running || !clash || !session?.hotSwitch.modes.has(mode)) return false;
+    await clash.patchMode(mode);
+    if (activeCore !== session || !core.getCoreStatus().running) return false;
+    session.settings = { ...session.settings, routingMode: mode };
+    refreshTray();
+    return true;
   }
 
   async function save(state: PersistedState): Promise<void> {
@@ -314,7 +371,7 @@ async function runDesktop(
       await rm(ruleSetCache, { force: true });
     } finally {
       if (current) {
-        await start(current.nodeId, current.config, { ...current.settings, systemProxyMode: activeSystemProxy }, false);
+        await start(current.nodeId, configForRestart(current), { ...current.settings, systemProxyMode: activeSystemProxy }, false);
       }
     }
   }
@@ -323,7 +380,7 @@ async function runDesktop(
     const schema = probeSchema(await core.getCoreVersion());
     const config = buildSingBoxConfig({
       node, settings, rules: saved.rules, nodes: saved.nodes, groups: saved.groups, scenarios: saved.scenarios,
-      platform, schema, clashApiSecret: randomUUID(),
+      platform, schema, hotSwitch: true, clashApiSecret: randomUUID(),
     });
     await start(node.id, JSON.stringify(config), settings, core.getCoreStatus().running, true);
   }
@@ -332,7 +389,7 @@ async function runDesktop(
     const settings = { ...current.settings, systemProxyMode: activeSystemProxy, tunEnabled: activeTun };
     const node = saved.nodes.find(({ id }) => id === current.nodeId);
     if (node) await configureFromTray(node, settings);
-    else await start(current.nodeId, current.config, settings, core.getCoreStatus().running);
+    else await start(current.nodeId, configForRestart(current), settings, core.getCoreStatus().running);
   }
 
   const trayAction = (work: () => Promise<void>) => () => {
@@ -359,11 +416,96 @@ async function runDesktop(
     } catch { return false; }
   };
 
+  function cancelHideDestroyTimer(): void {
+    clearTimeout(hideDestroyTimer);
+    hideDestroyTimer = undefined;
+  }
+
+  function scheduleHiddenDestroy(): void {
+    cancelHideDestroyTimer();
+    hideDestroyTimer = setTimeout(() => {
+      hideDestroyTimer = undefined;
+      if (!window || window.isDestroyed() || window.isVisible() || exiting || shutdown.signal.aborted) return;
+      if (probes.hasActiveTests() || downloading || appUpdateInProgress || captureInProgress) {
+        scheduleHiddenDestroy();
+        return;
+      }
+      const target = window;
+      window = undefined;
+      target.destroy();
+    }, 10_000);
+  }
+
+  let visibilitySyncPending = false;
+  function syncVisibleWindow(): void {
+    cancelHideDestroyTimer();
+    // A single restore may emit both 'show' and 'restore'.
+    if (visibilitySyncPending) return;
+    visibilitySyncPending = true;
+    queueMicrotask(() => {
+      visibilitySyncPending = false;
+      if (!isWindowVisible()) return;
+      send('statusChange', core.getCoreStatus());
+      const latest = trafficHistory[trafficHistory.length - 1];
+      if (latest) send('traffic', latest);
+    });
+  }
+
+  function createWindow(): BrowserWindow {
+    const createdWindow = new BrowserWindow({
+      width: 1200, height: 820, minWidth: 360, minHeight: 480,
+      autoHideMenuBar: true,
+      icon: resolveIconPath('idle'),
+      backgroundColor: '#efeff4',
+      webPreferences: {
+        preload: join(__dirname, 'preload.cjs'),
+        contextIsolation: true, nodeIntegration: false, sandbox: true,
+      },
+    });
+    createdWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    createdWindow.webContents.on('will-navigate', (event) => event.preventDefault());
+    createdWindow.webContents.on('will-redirect', (event) => event.preventDefault());
+    createdWindow.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+    createdWindow.webContents.session.setPermissionCheckHandler(() => false);
+    createdWindow.webContents.session.setDisplayMediaRequestHandler(async (_request, callback) => {
+      try {
+        const sources = await desktopCapturer.getSources({ types: ['screen'] });
+        callback(sources[0] ? { video: sources[0] } : {});
+      } catch {
+        callback({});
+      }
+    });
+    createdWindow.on('close', (event) => {
+      if (!exiting && !shutdown.signal.aborted) {
+        event.preventDefault();
+        createdWindow.hide();
+        scheduleHiddenDestroy();
+      }
+    });
+    createdWindow.on('show', syncVisibleWindow);
+    createdWindow.on('restore', syncVisibleWindow);
+    createdWindow.on('closed', () => {
+      if (window === createdWindow) {
+        cancelHideDestroyTimer();
+        window = undefined;
+      }
+    });
+    return createdWindow;
+  }
+
   function show(): void {
-    if (!window || window.isDestroyed() || captureInProgress || shutdown.signal.aborted) return;
+    cancelHideDestroyTimer();
+    if (!tray || captureInProgress || exiting || shutdown.signal.aborted) return;
+    if (!window || window.isDestroyed()) {
+      window = createWindow();
+      refreshTray(true);
+      void window.loadURL(renderer).catch(report);
+      return;
+    }
     if (window.isMinimized()) window.restore();
     window.show();
     window.focus();
+    syncVisibleWindow();
   }
 
   async function captureScreens(sourceWindow: BrowserWindow): Promise<string[]> {
@@ -377,7 +519,9 @@ async function runDesktop(
     return sources.filter(({ thumbnail }) => !thumbnail.isEmpty()).map(({ thumbnail }) => thumbnail.toDataURL());
   }
 
-  type IpcMethods = Omit<PrismBridge, 'onLog' | 'onTraffic' | 'onUpdateProgress' | 'testTcping' | 'testRealDelay' | 'testDownloadSpeed'>;
+  type IpcMethods = Omit<PrismBridge,
+    'onLog' | 'onTraffic' | 'onStatusChange' | 'onStateChange' | 'onUpdateProgress' |
+    'testTcping' | 'testRealDelay' | 'testDownloadSpeed'>;
   const methods: IpcMethods = {
     getPlatformInfo: async () => ({ platform, arch: process.arch }),
     getCoreStatus: async () => {
@@ -417,6 +561,9 @@ async function runDesktop(
       return queue(stop);
     },
     restartProxy: (...args) => queue(() => start(...args, true)),
+    selectNode: (nodeId, outboundTag) => queue(() => selectNode(nodeId, outboundTag)).catch(() => false),
+    setRoutingMode: (mode) => queue(() => setRoutingMode(mode)).catch(() => false),
+    getTelemetrySnapshot: async () => ({ history: [...trafficHistory], logs: [...recentLogs] }),
     loadState: async () => saved,
     saveState: (state) => queue(() => save(state)),
     webdavTest: testWebDav,
@@ -491,7 +638,7 @@ async function runDesktop(
               await stop();
             }
           }, async () => {
-            nextVersion = await core.getCoreVersion();
+            nextVersion = await core.refreshCoreVersion();
             if (!nextVersion) throw new Error('Downloaded sing-box binary failed version check');
             if (previous) {
               send('updateProgress', { target: 'core', stage: 'restarting', message: nextVersion });
@@ -500,14 +647,15 @@ async function runDesktop(
           });
           send('updateProgress', { target: 'core', stage: 'done', message: nextVersion ?? undefined });
         } catch (error) {
-          await core.getCoreVersion().catch(() => null);
+          await core.refreshCoreVersion().catch(() => null);
           send('updateProgress', { target: 'core', stage: 'error', message: error instanceof Error ? error.message : String(error) });
           if (stoppedForSwap && previous && !core.getCoreStatus().running) {
-            await start(previous.nodeId, previous.config, { ...previous.settings, systemProxyMode: activeSystemProxy }, false, true).catch(report);
+            await start(previous.nodeId, configForRestart(previous), { ...previous.settings, systemProxyMode: activeSystemProxy }, false, true).catch(report);
           }
           throw error;
         } finally {
           downloading = false;
+          send('statusChange', core.getCoreStatus());
         }
       });
     },
@@ -554,65 +702,41 @@ async function runDesktop(
   registerBatch('testDownloadSpeed', probes.testDownloadSpeed.bind(probes));
 
   Menu.setApplicationMenu(null);
-  window = new BrowserWindow({
-    width: 1200, height: 820, minWidth: 360, minHeight: 480,
-    autoHideMenuBar: true,
-    icon: resolveIconPath('idle'),
-    backgroundColor: '#efeff4',
-    webPreferences: {
-      preload: join(__dirname, 'preload.cjs'),
-      contextIsolation: true, nodeIntegration: false, sandbox: true,
-    },
-  });
-  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  window.webContents.on('will-navigate', (event) => event.preventDefault());
-  window.webContents.on('will-redirect', (event) => event.preventDefault());
-  window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
-  window.webContents.session.setPermissionCheckHandler(() => false);
-  window.webContents.session.setDisplayMediaRequestHandler(async (_request, callback) => {
-    try {
-      const sources = await desktopCapturer.getSources({ types: ['screen'] });
-      callback(sources[0] ? { video: sources[0] } : {});
-    } catch {
-      callback({});
-    }
-  });
-  window.on('close', (event) => {
-    if (!exiting && !shutdown.signal.aborted) {
-      event.preventDefault();
-      window?.hide();
-    }
-  });
+  window = createWindow();
 
   tray = new TrayManager({
     show,
     toggleConnection: trayAction(async () => {
-      if (core.getCoreStatus().running) return stop();
-      const node = saved.nodes.find(({ id }) => id === saved.activeNodeId) ?? saved.nodes[0];
-      if (!node) return show();
-      await configureFromTray(node, saved.settings);
-      if (saved.activeNodeId !== node.id) {
-        await save({ ...saved, activeNodeId: node.id });
-        window?.reload();
+      if (core.getCoreStatus().running) {
+        await stop();
+      } else {
+        const node = saved.nodes.find(({ id }) => id === saved.activeNodeId) ?? saved.nodes[0];
+        if (!node) return show();
+        await configureFromTray(node, saved.settings);
+        if (saved.activeNodeId !== node.id) await save({ ...saved, activeNodeId: node.id });
       }
+      send('stateChange', saved);
     }),
     setRouting: (routingMode) => trayAction(async () => {
       const settings = { ...saved.settings, routingMode };
-      const node = saved.nodes.find(({ id }) => core.getCoreStatus().nodeId === id);
-      if (node) await configureFromTray(node, settings);
+      const status = core.getCoreStatus();
+      if (status.running && !await setRoutingMode(routingMode).catch(() => false)) {
+        const node = saved.nodes.find(({ id }) => status.nodeId === id);
+        if (node) await configureFromTray(node, settings);
+      }
       await save({ ...saved, settings });
-      window?.reload();
+      send('stateChange', saved);
     })(),
     toggleSystemProxy: trayAction(async () => {
       const systemProxyMode = saved.settings.systemProxyMode === 'set' ? 'clear' : 'set';
       const settings = { ...saved.settings, systemProxyMode } satisfies AppSettings;
       await applySystemProxy(systemProxyMode);
       await save({ ...saved, settings });
-      window?.reload();
+      send('stateChange', saved);
     }),
     quit: () => app.quit(),
   });
-  refreshTray();
+  refreshTray(true);
   app.on('activate', show);
   process.once('SIGINT', () => app.quit());
   process.once('SIGTERM', () => app.quit());

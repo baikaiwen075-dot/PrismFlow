@@ -56,6 +56,35 @@ it('keeps progress scoped per batch and removes progress and telemetry listeners
   expect(events.listenerCount(channel('traffic'))).toBe(0);
 });
 
+it('forwards hot switches, snapshots and lifecycle events and removes their listeners', async () => {
+  const snapshot = { history: [], logs: [] };
+  electron.invoke.mockReset().mockResolvedValueOnce(true).mockResolvedValueOnce(false).mockResolvedValueOnce(snapshot);
+  await import('../preload/index');
+  const [, bridge] = electron.exposeInMainWorld.mock.lastCall!;
+  await expect(bridge.selectNode!('first', 'node-1')).resolves.toBe(true);
+  await expect(bridge.setRoutingMode!('direct')).resolves.toBe(false);
+  await expect(bridge.getTelemetrySnapshot!()).resolves.toEqual(snapshot);
+  expect(electron.invoke.mock.calls).toEqual([
+    [channel('selectNode'), 'first', 'node-1'],
+    [channel('setRoutingMode'), 'direct'],
+    [channel('getTelemetrySnapshot')],
+  ]);
+
+  const status = vi.fn();
+  const state = vi.fn();
+  const offStatus = bridge.onStatusChange!(status);
+  const offState = bridge.onStateChange!(state);
+  const events = electron.events!;
+  events.emit(channel('statusChange'), {}, { running: false });
+  events.emit(channel('stateChange'), {}, { nodes: [] });
+  expect(status).toHaveBeenCalledExactlyOnceWith({ running: false });
+  expect(state).toHaveBeenCalledExactlyOnceWith({ nodes: [] });
+  offStatus();
+  offState();
+  expect(events.listenerCount(channel('statusChange'))).toBe(0);
+  expect(events.listenerCount(channel('stateChange'))).toBe(0);
+});
+
 it('forwards all updater methods to the corresponding IPC channels', async () => {
   electron.invoke.mockReset().mockResolvedValue(undefined);
   const repo = 'example/prismflow-test';

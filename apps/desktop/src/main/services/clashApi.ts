@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises';
-import type { ActiveConnection, LogEntry, TrafficTick } from '@prismflow/core';
+import type { ActiveConnection, LogEntry, RoutingMode, TrafficTick } from '@prismflow/core';
 import type { ClashEndpoint } from './coreProcess';
 
 interface Connection {
@@ -32,20 +32,37 @@ function mapConnection(entry: Connection): ActiveConnection {
 
 export class ClashApiClient {
   private readonly base: string;
-  private readonly headers: HeadersInit;
+  private readonly headers: Record<string, string>;
 
   constructor({ port, secret }: ClashEndpoint) {
     this.base = `http://127.0.0.1:${port}`;
     this.headers = secret ? { Authorization: `Bearer ${secret}` } : {};
   }
 
-  private async request(path: string, method: string, signal: AbortSignal): Promise<Response> {
-    const response = await fetch(this.base + path, { method, headers: this.headers, signal, redirect: 'error' });
+  private async request(path: string, method: string, signal: AbortSignal, data?: Record<string, string>): Promise<Response> {
+    const response = await fetch(this.base + path, {
+      method, signal, redirect: 'error',
+      headers: data ? { ...this.headers, 'Content-Type': 'application/json' } : this.headers,
+      body: data ? JSON.stringify(data) : undefined,
+    });
     if (!response.ok) {
       await response.body?.cancel();
       throw new Error(`Clash API returned HTTP ${response.status}`);
     }
     return response;
+  }
+
+  async selectProxy(group: string, name: string): Promise<void> {
+    if (!group.trim() || group === '.' || group === '..' || !name.trim()) throw new Error('Invalid proxy group or name');
+    const response = await this.request(`/proxies/${encodeURIComponent(group)}`, 'PUT', AbortSignal.timeout(5000), { name });
+    await response.body?.cancel();
+  }
+
+  async patchMode(mode: RoutingMode): Promise<void> {
+    const response = await this.request('/configs', 'PATCH', AbortSignal.timeout(5000), {
+      mode: mode[0].toUpperCase() + mode.slice(1),
+    });
+    await response.body?.cancel();
   }
 
   async getConnections(): Promise<ActiveConnection[]> {

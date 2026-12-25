@@ -4,10 +4,12 @@ import { formatBytes, formatSpeed, sortNodes } from '@prismflow/core'
 import { ConnectButton, ModeSwitch } from '../components/ProxyControls'
 import { Button, PageTitle, Switch } from '../components/ui'
 import { emptyTraffic } from '../model'
+import { usePrismTraffic } from '../telemetryStore'
 import { usePrism } from '../usePrism'
 
 function SmoothCurve() {
-  const { history, traffic, t } = usePrism()
+  const { t } = usePrism()
+  const { history, traffic } = usePrismTraffic()
   const gradientId = useId()
   const samples = [...Array.from({ length: 48 - Math.min(48, history.length) }, () => emptyTraffic), ...history.slice(-48)]
   const max = Math.max(1, ...samples.map((sample) => sample.downBps))

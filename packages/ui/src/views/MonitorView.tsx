@@ -4,12 +4,14 @@ import { formatBytes, type ActiveConnection, type LogEntry, type RuleAction } fr
 import { Button, Empty, PageTitle } from '../components/ui'
 import { logText } from '../i18n'
 import { destinationHost, id, ipPrefix, ruleActions, validRuleValues } from '../model'
+import { usePrismLogs } from '../telemetryStore'
 import { UiError, usePrism } from '../usePrism'
 
 const levels = ['all', 'info', 'warn', 'error', 'debug', 'trace', 'fatal', 'panic'] as const
 
 export function MonitorView() {
-  const { bridge, t, busy, changeRules, logs, clearLogs, state, report, setNotice } = usePrism()
+  const { bridge, t, busy, changeRules, state, report, setNotice } = usePrism()
+  const { logs, clearLogs } = usePrismLogs()
   const [tab, setTab] = useState<'connections' | 'logs'>('connections')
   const [connections, setConnections] = useState<ActiveConnection[]>([])
   const [connectionProblem, setConnectionProblem] = useState(false)

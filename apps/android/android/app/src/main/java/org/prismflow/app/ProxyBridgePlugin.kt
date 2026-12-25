@@ -12,7 +12,6 @@ import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
-import android.os.SystemClock
 import androidx.activity.result.ActivityResult
 import androidx.core.content.ContextCompat
 import com.getcapacitor.JSObject
@@ -63,6 +62,11 @@ class ProxyBridgePlugin : Plugin() {
     private var qrScanPending = false
     private var backupSavePending = false
     private var receiving = false
+    private var foreground = true
+    private var isRunning = false
+    private var trafficJob: Job? = null
+    private var statusJob: Job? = null
+    private var lastRoutingFingerprint: String? = null
     private val clash by lazy { ClashApi(context) }
     private val logs = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -71,30 +75,90 @@ class ProxyBridgePlugin : Plugin() {
         }
     }
 
+    private val statusChanges = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            refreshVpnStatus()
+        }
+    }
+
     override fun load() {
         ContextCompat.registerReceiver(context, logs, IntentFilter(ProxyVpnService.LOG), ContextCompat.RECEIVER_NOT_EXPORTED)
+        ContextCompat.registerReceiver(context, statusChanges, IntentFilter(ProxyVpnService.STATUS_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED)
         receiving = true
-        scope.launch {
-            var previous: Triple<Long, Long, Long>? = null
+        refreshVpnStatus()
+    }
+
+    private fun publicStatus(status: JSONObject): JSObject = JSObject.fromJSONObject(status).apply {
+        remove("request")
+        remove("pid")
+        LibboxAdapter.version()?.let { put("coreVersion", it) }
+    }
+
+    // A missing or corrupt service status must not prevent loading or saving the user's state.
+    private fun vpnRunning(): Boolean =
+        runCatching { ProxyVpnService.status(context).optBoolean("running") }.getOrDefault(false)
+
+    private fun refreshVpnStatus() {
+        statusJob?.cancel()
+        trafficJob?.cancel()
+        trafficJob = null
+        clash.invalidate()
+        statusJob = scope.launch {
+            val status = withContext(Dispatchers.IO) {
+                runCatching { publicStatus(ProxyVpnService.status(context)) }
+                    .getOrElse { JSObject().put("running", false) }
+            }
+            val wasRunning = isRunning
+            isRunning = status.optBoolean("running")
+            notifyListeners("statusChange", status)
+            if (wasRunning && !isRunning) traffic(0, 0, 0, 0)
+            syncTrafficStream()
+        }
+    }
+
+    private fun syncTrafficStream() {
+        if (!foreground || !isRunning) {
+            trafficJob?.cancel()
+            trafficJob = null
+            return
+        }
+        if (trafficJob?.isActive == true) return
+        trafficJob = scope.launch(Dispatchers.IO) {
+            var retryDelay = 1000L
             while (isActive) {
-                val totals = withContext(Dispatchers.IO) {
-                    runCatching { clash.request("/connections") }.getOrNull()
+                try {
+                    clash.streamTraffic { up, down, uploaded, downloaded ->
+                        retryDelay = 1000L
+                        launch(Dispatchers.Main) { traffic(up, down, uploaded, downloaded) }
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    // Reconnect only after a stream failure. Normal ticks perform no disk or service reads.
                 }
-                if (totals == null) {
-                    if (previous != null) traffic(0, 0, 0, 0)
-                    previous = null
-                } else {
-                    val current = Triple(totals.optLong("uploadTotal"), totals.optLong("downloadTotal"), SystemClock.elapsedRealtime())
-                    val old = previous
-                    val elapsed = (current.third - (old?.third ?: current.third)).coerceAtLeast(1)
-                    val up = if (old == null) 0 else (current.first - old.first).coerceAtLeast(0) * 1000 / elapsed
-                    val down = if (old == null) 0 else (current.second - old.second).coerceAtLeast(0) * 1000 / elapsed
-                    traffic(up, down, current.first, current.second)
-                    previous = current
+                delay(retryDelay)
+                retryDelay = (retryDelay * 2).coerceAtMost(30_000L)
+                clash.invalidate()
+                if (!vpnRunning()) {
+                    // A terminated VPN process may not have published STATUS_CHANGED.
+                    withContext(Dispatchers.Main) { refreshVpnStatus() }
+                    break
                 }
-                delay(1000)
             }
         }
+    }
+
+    override fun handleOnResume() {
+        super.handleOnResume()
+        foreground = true
+        refreshVpnStatus()
+    }
+
+    override fun handleOnPause() {
+        foreground = false
+        syncTrafficStream()
+        super.handleOnPause()
     }
 
     private fun traffic(up: Long, down: Long, uploaded: Long, downloaded: Long) =
@@ -102,7 +166,11 @@ class ProxyBridgePlugin : Plugin() {
             .put("upTotal", uploaded).put("downTotal", downloaded))
 
     override fun handleOnDestroy() {
-        if (receiving) context.unregisterReceiver(logs)
+        if (receiving) {
+            receiving = false
+            runCatching { context.unregisterReceiver(logs) }
+            runCatching { context.unregisterReceiver(statusChanges) }
+        }
         scope.cancel()
         super.handleOnDestroy()
     }
@@ -131,11 +199,7 @@ class ProxyBridgePlugin : Plugin() {
         call.resolve(JSObject().put("platform", "android").put("arch", Build.SUPPORTED_ABIS.firstOrNull()))
 
     @PluginMethod fun getCoreStatus(call: PluginCall) = io(call) {
-        JSObject.fromJSONObject(ProxyVpnService.status(context)).apply {
-            remove("request")
-            remove("pid")
-            LibboxAdapter.version()?.let { put("coreVersion", it) }
-        }
+        publicStatus(ProxyVpnService.status(context))
     }
 
     @PluginMethod fun getCoreVersion(call: PluginCall) = io(call) {
@@ -284,6 +348,7 @@ class ProxyBridgePlugin : Plugin() {
     }
 
     @PluginMethod fun startProxy(call: PluginCall) {
+        clash.invalidate()
         activity.runOnUiThread {
             if (consentPending) {
                 call.reject("VPN consent is already pending")
@@ -320,6 +385,13 @@ class ProxyBridgePlugin : Plugin() {
 
     @PluginMethod fun restartProxy(call: PluginCall) = startProxy(call)
 
+    private fun savedNodeName(nodeId: String): String {
+        val nodes = runCatching { context.readJson("state.json") }.getOrNull()?.optJSONArray("nodes") ?: return ""
+        return (0 until nodes.length()).asSequence()
+            .mapNotNull { nodes.optJSONObject(it) }
+            .firstOrNull { it.optString("id") == nodeId }?.optString("name").orEmpty()
+    }
+
     private fun start(call: PluginCall) = run(call) {
         lifecycle.withLock {
             (activity as? MainActivity)?.requestNotifications()
@@ -329,11 +401,7 @@ class ProxyBridgePlugin : Plugin() {
             val nodeId = checkNotNull(call.getString("nodeId"))
             withContext(Dispatchers.IO) {
                 disk.withLock {
-                    val nodes = runCatching { context.readJson("state.json") }.getOrNull()?.optJSONArray("nodes")
-                    val nodeName = (0 until (nodes?.length() ?: 0)).asSequence()
-                        .mapNotNull { nodes?.optJSONObject(it) }
-                        .firstOrNull { it.optString("id") == nodeId }
-                        ?.optString("name").orEmpty().ifBlank { call.getString("nodeName").orEmpty() }
+                    val nodeName = savedNodeName(nodeId).ifBlank { call.getString("nodeName").orEmpty() }
                     val session = JSONObject().put("nodeId", nodeId).put("nodeName", nodeName)
                         .put("language", settings.optString("language"))
                         .put("configJson", config).put("perApp", perApp)
@@ -347,11 +415,83 @@ class ProxyBridgePlugin : Plugin() {
     }
 
     @PluginMethod fun stopProxy(call: PluginCall) = run(call) {
+        clash.invalidate()
         lifecycle.withLock {
             if (withContext(Dispatchers.IO) { ProxyVpnService.status(context).optBoolean("running") }) {
                 sendCommand(ProxyVpnService.STOP)
             }
             null
+        }
+    }
+
+    @PluginMethod fun selectNode(call: PluginCall) = hotSwitch(call) { _, config ->
+        val nodeId = checkNotNull(call.getString("nodeId"))
+        val outboundTag = checkNotNull(call.getString("outboundTag"))
+        require(nodeId.isNotBlank() && outboundTag.isNotBlank())
+        val outbounds = config.getJSONArray("outbounds")
+        val selector = (0 until outbounds.length()).asSequence()
+            .mapNotNull { outbounds.optJSONObject(it) }
+            .first { it.optString("type") == "selector" && it.optString("tag") == "proxy" }
+        val members = selector.getJSONArray("outbounds")
+        check((0 until members.length()).any { members.opt(it) == outboundTag })
+        clash.selectProxy("proxy", outboundTag)
+        selector.put("default", outboundTag)
+        nodeId
+    }
+
+    @PluginMethod fun setRoutingMode(call: PluginCall) = hotSwitch(call) { session, config ->
+        val mode = checkNotNull(call.getString("mode"))
+        val api = config.getJSONObject("experimental").getJSONObject("clash_api")
+        // Keep the original capabilities across Rule -> Direct -> Rule and tile restarts.
+        val compiledMode = if (session.has("compiledMode")) session.getString("compiledMode")
+            else api.getString("default_mode")
+        val rules = config.optJSONObject("route")?.optJSONArray("rules")
+        val modes = (0 until (rules?.length() ?: 0)).mapNotNullTo(mutableSetOf()) {
+            rules?.optJSONObject(it)?.opt("clash_mode") as? String
+        }
+        check(supportsRoutingMode(compiledMode, modes, mode))
+        clash.patchMode(mode)
+        session.put("compiledMode", compiledMode)
+        api.put("default_mode", clashModeName(mode))
+        null
+    }
+
+    // A successful selector change returns its node ID. A mode change only updates the session.
+    private fun hotSwitch(call: PluginCall, change: (JSONObject, JSONObject) -> String?) = run(call) {
+        lifecycle.withLock {
+            try {
+                val updatedStatus = withContext(Dispatchers.IO) {
+                    val status = ProxyVpnService.status(context)
+                    check(status.optBoolean("running"))
+                    disk.withLock {
+                        val session = checkNotNull(context.readJson(ProxyVpnService.SESSION))
+                        val config = JSONObject(session.getString("configJson"))
+                        val nodeId = change(session, config)
+                        session.put("configJson", config.toString())
+                        if (nodeId != null) {
+                            session.put("nodeId", nodeId).put("nodeName", savedNodeName(nodeId))
+                        }
+                        // A notification action can stop or replace the VPN in the other process.
+                        val current = checkNotNull(context.readJson(ProxyVpnService.STATUS))
+                        check(current.optBoolean("running") && current.optLong("startedAt") == status.optLong("startedAt"))
+                        context.writeJson(ProxyVpnService.SESSION, session)
+                        if (nodeId == null) null else {
+                            current.put("nodeId", nodeId)
+                            context.writeJson(ProxyVpnService.STATUS, current)
+                            publicStatus(current)
+                        }
+                    }
+                }
+                if (updatedStatus != null) {
+                    context.startService(ProxyVpnService.command(context, ProxyVpnService.REFRESH_NOTIFICATION))
+                    notifyListeners("statusChange", updatedStatus)
+                }
+                JSObject().put("switched", true)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                JSObject().put("switched", false)
+            }
         }
     }
 
@@ -443,18 +583,31 @@ class ProxyBridgePlugin : Plugin() {
         }
     }
 
-    @PluginMethod fun loadState(call: PluginCall) = io(call) {
-        JSObject().put("state", context.readJson("state.json") ?: JSONObject.NULL)
+    @PluginMethod fun loadState(call: PluginCall) = run(call) {
+        withContext(Dispatchers.IO) {
+            disk.withLock {
+                val state = context.readJson("state.json")
+                lastRoutingFingerprint = if (vpnRunning()) null else routingConfigFingerprint(state)
+                JSObject().put("state", state ?: JSONObject.NULL)
+            }
+        }
     }
 
     @PluginMethod fun saveState(call: PluginCall) = run(call) {
         val next = checkNotNull(call.getObject("state"))
         withContext(Dispatchers.IO) {
             disk.withLock {
-                val previous = runCatching { context.readJson("state.json") }.getOrNull()
+                if (vpnRunning()) {
+                    context.writeJson("state.json", next)
+                    lastRoutingFingerprint = null
+                    return@withLock
+                }
+                val previous = lastRoutingFingerprint
+                    ?: routingConfigFingerprint(runCatching { context.readJson("state.json") }.getOrNull())
+                val fingerprint = routingConfigFingerprint(next)
                 context.writeJson("state.json", next)
-                val running = ProxyVpnService.status(context).optBoolean("running")
-                if (!running && routingConfigFingerprint(previous) != routingConfigFingerprint(next)) {
+                lastRoutingFingerprint = fingerprint
+                if (previous != fingerprint) {
                     runCatching {
                         context.readJson(ProxyVpnService.SESSION)?.let { session ->
                             context.writeJson(ProxyVpnService.SESSION, session.put("stale", true))

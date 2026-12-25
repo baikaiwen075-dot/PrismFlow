@@ -84,6 +84,20 @@ internal fun Context.writeJson(name: String, value: JSONObject) {
     }
 }
 
+private val volatileNodeKeys = setOf("metrics", "updatedAt", "createdAt")
+private val nonCoreSettings = setOf(
+    "theme", "language", "updateRepo", "webdavSync",
+    "delayTestUrl", "delayTestTimeoutMs", "delayTestConcurrency", "customDelayTestUrls",
+    "speedTestUrl", "speedTestTimeoutMs", "speedTestConcurrency", "customSpeedTestUrls",
+)
+
+// Preserve Android JSONObject's insertion order and reuse nested values without reparsing them.
+private fun JSONObject.withoutKeys(excluded: Set<String>): JSONObject {
+    val result = JSONObject()
+    for (key in keys()) if (key !in excluded) result.put(key, opt(key))
+    return result
+}
+
 internal fun routingConfigFingerprint(state: JSONObject?): String {
     if (state == null) return ""
     val digest = MessageDigest.getInstance("SHA-256")
@@ -93,28 +107,13 @@ internal fun routingConfigFingerprint(state: JSONObject?): String {
     if (rawNodes != null) {
         for (i in 0 until rawNodes.length()) {
             val item = rawNodes.optJSONObject(i) ?: continue
-            val copy = JSONObject(item.toString())
-            copy.remove("metrics")
-            copy.remove("updatedAt")
-            copy.remove("createdAt")
-            nodes.put(copy)
+            nodes.put(item.withoutKeys(volatileNodeKeys))
         }
     }
     normalized.put("nodes", nodes)
     normalized.put("rules", state.optJSONArray("rules") ?: JSONArray())
     normalized.put("scenarios", state.optJSONArray("scenarios") ?: JSONArray())
-    val rawSettings = state.optJSONObject("settings")
-    if (rawSettings != null) {
-        val settings = JSONObject(rawSettings.toString())
-        for (nonCore in listOf(
-            "theme", "language", "updateRepo", "webdavSync",
-            "delayTestUrl", "delayTestTimeoutMs", "delayTestConcurrency", "customDelayTestUrls",
-            "speedTestUrl", "speedTestTimeoutMs", "speedTestConcurrency", "customSpeedTestUrls",
-        )) {
-            settings.remove(nonCore)
-        }
-        normalized.put("settings", settings)
-    }
+    state.optJSONObject("settings")?.let { normalized.put("settings", it.withoutKeys(nonCoreSettings)) }
     return digest.digest(normalized.toString().toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
 }

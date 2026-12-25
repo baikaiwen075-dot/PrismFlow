@@ -154,6 +154,8 @@ export class ProbeRunner {
     private readonly schema: () => Promise<SingBoxConfigOptions['schema']> = async () => '1.11',
   ) {}
 
+  hasActiveTests(): boolean { return this.active.size > 0; }
+
   async cancelTests(): Promise<void> {
     const active = [...this.active];
     for (const [controller] of active) controller.abort();

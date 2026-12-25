@@ -1,6 +1,6 @@
 import type {
-  CoreEngineAdapter, ProbeBatchConfigOptions, ProbeBatchConfigResult, RoutingRule,
-  ProxyNode, RouteTarget, RoutingMode, SingBoxConfigOptions,
+  CoreEngineAdapter, ProbeBatchConfigOptions, ProbeBatchConfigResult, ProbePoolConfigOptions, ProbePoolConfigResult,
+  ProxyNode, RouteTarget, RoutingMode, RoutingRule, SingBoxConfigOptions,
 } from '../types.js';
 import { CHINA_DIRECT_FALLBACK_DOMAINS, GOOGLE_PROXY_DOMAINS } from '../defaults.js';
 import { applyRuleSetMirror, geoRuleSetKey, isValidRuleSetUrl, resolveRuleSetSourceUrl } from '../utils/semver.js';
@@ -442,6 +442,67 @@ export function buildProbeBatchConfig({
       route: { rules, ...(modern ? { default_domain_resolver: 'dns-local' } : { final: 'probe-block' }) },
     },
     portMap,
+    ...(skipped.length ? { skipped } : {}),
+  };
+}
+
+/** One independent selector per worker. Node tags stay stable when a peer is skipped. */
+export function buildProbePoolConfig(options: ProbePoolConfigOptions): ProbePoolConfigResult {
+  const { nodes, schema, clashApiPort, clashApiSecret } = options;
+  if (!isPort(clashApiPort) || !options.workerPorts.every(isPort)) {
+    throw new RangeError('Probe and Clash API ports must be within 1–65535');
+  }
+  if (!clashApiSecret.trim()) throw new Error('Probe Clash API secret must not be blank');
+
+  const modern = schema === 'modern';
+  const outbounds: Array<Record<string, unknown>> = [];
+  const endpoints: Array<Record<string, unknown>> = [];
+  const nodeTags: ProbePoolConfigResult['nodeTags'] = [];
+  const skipped: NonNullable<ProbePoolConfigResult['skipped']> = [];
+  nodes.forEach((node, index) => {
+    const tag = `probe-node-${index + 1}`;
+    try {
+      const endpoint = node.protocol === 'wireguard' && (modern || !!node.persistentKeepaliveInterval);
+      const compiled = endpoint
+        ? buildWireGuardEndpoint(node, tag)
+        : buildOutboundFromNode(node, tag, options, schema);
+      if (!compiled || !isUsableSecondaryNode(node, schema)) {
+        throw new Error(`Invalid or unsupported ${node.protocol} node`);
+      }
+      (endpoint ? endpoints : outbounds).push(compiled);
+      nodeTags.push({ nodeId: node.id, tag });
+    } catch (error) {
+      skipped.push({ nodeId: node.id, error: error instanceof Error ? error.message : 'Unsupported node configuration' });
+    }
+  });
+
+  const workerPorts = options.workerPorts.slice(0, nodeTags.length);
+  const allNodeTags = nodeTags.map(({ tag }) => tag);
+  const selectorTags = workerPorts.map((_, w) => `probe-sel-${w}`);
+  const inboundTags = workerPorts.map((_, w) => `probe-in-${w}`);
+  const inbounds = workerPorts.map((port, w) => mixedInbound(inboundTags[w], port));
+  const rules: Array<Record<string, unknown>> = [];
+  selectorTags.forEach((tag, w) => {
+    outbounds.push({ type: 'selector', tag, outbounds: allNodeTags, default: allNodeTags[0] });
+    rules.push({ inbound: inboundTags[w], ...routeTo(tag) });
+  });
+  if (modern) {
+    if (inboundTags.length) rules.push({ inbound: inboundTags, invert: true, action: 'reject' });
+  } else {
+    outbounds.push({ type: 'block', tag: 'probe-block' });
+  }
+
+  return {
+    config: {
+      log: { level: options.logLevel ?? 'warn', timestamp: true },
+      inbounds,
+      outbounds,
+      ...(endpoints.length ? { endpoints } : {}),
+      ...(modern ? { dns: { strategy: 'prefer_ipv4', servers: [{ type: 'local', tag: 'dns-local' }] } } : {}),
+      route: { rules, ...(modern ? { default_domain_resolver: 'dns-local' } : { final: 'probe-block' }) },
+      experimental: { clash_api: { external_controller: `${LOOPBACK}:${clashApiPort}`, secret: clashApiSecret } },
+    },
+    nodeTags, selectorTags, workerPorts, clashApiPort, clashApiSecret,
     ...(skipped.length ? { skipped } : {}),
   };
 }

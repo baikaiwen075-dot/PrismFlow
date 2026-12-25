@@ -5,8 +5,11 @@ directories:
 files:
   - dist/**
   - '!dist/icons/**'
+  - '!dist/bin/**'
   - '!node_modules/**'
 extraResources:
+  - from: dist/bin
+    to: bin
   - from: dist/icons
     to: icons
   - from: ../../packages/ui/dist

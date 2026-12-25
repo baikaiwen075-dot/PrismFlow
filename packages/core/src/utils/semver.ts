@@ -146,8 +146,12 @@ export function selectAppUpdateAsset(
   options: { platform: 'windows' | 'android'; arch?: string; installMode?: 'nsis' | 'portable' },
 ): ReleaseAssetInfo | undefined {
   if (options.platform === 'android') {
-    const apks = assets.filter(({ name }) => name.toLowerCase().endsWith('.apk') && !name.toLowerCase().includes('debug'));
-    return apks[0];
+    const arch = options.arch?.trim().toLowerCase();
+    const apks = assets.filter(({ name }) => /\.apk$/i.test(name) && !/debug|unsigned/i.test(name));
+    return (arch ? apks.find(({ name }) => name.toLowerCase().endsWith(`-${arch}.apk`)) : undefined)
+      ?? apks.find(({ name }) => name.toLowerCase() === 'prismflow-android.apk')
+      ?? apks.find(({ name }) => !/arm64-v8a|armeabi-v7a|x86/i.test(name))
+      ?? apks[0];
   }
   const arch = (options.arch || 'x64').toLowerCase();
   const ext = options.installMode === 'portable' ? '.zip' : '.exe';

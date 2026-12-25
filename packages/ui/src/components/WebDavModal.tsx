@@ -4,13 +4,11 @@ import { exportBackup, parseBackup, validProbeUrl, validWebDavPath } from '../ba
 import type { Message } from '../i18n'
 import { usePrism } from '../usePrism'
 import { Button, Field, Modal, Switch } from './ui'
+import { webdavSyncTime } from './webdavTime'
+
+export { webdavSyncTime }
 
 const defaultPath = '/prismflow.json'
-
-export function webdavSyncTime(config: WebDavSyncConfig, locale: string) {
-  const date = new Date(config.lastSyncedAt ?? NaN)
-  return Number.isNaN(date.getTime()) ? undefined : date.toLocaleString(locale)
-}
 
 export function WebDavModal({ onClose, onRestore }: {
   onClose: () => void

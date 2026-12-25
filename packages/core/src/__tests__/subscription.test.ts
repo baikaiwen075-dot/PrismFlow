@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { assert, describe, expect, it } from 'vitest';
+import { parseSubscriptionContentAsync } from '../parsers/subscription-async.js';
 import { parseSubscriptionContent, parseSubscriptionUserInfo } from '../parsers/subscription.js';
 
 const uuid = '00000000-0000-4000-8000-000000000001';
@@ -258,5 +259,24 @@ describe('parseSubscriptionUserInfo', () => {
     expect(parseSubscriptionUserInfo('upload=NaN;total=1.5;extra=4')).toBeUndefined();
     expect(parseSubscriptionUserInfo(null)).toBeUndefined();
     expect(parseSubscriptionUserInfo()).toBeUndefined();
+  });
+});
+
+describe('parseSubscriptionContentAsync', () => {
+  it.each([
+    ['plain-uri', link],
+    ['base64-uri', Buffer.from(link).toString('base64')],
+    ['sing-box-json', '{"outbounds":[{"type":"socks","server":"example.com","server_port":1080}]}'],
+    ['clash-yaml', '{"proxies":[{"name":"mock","type":"socks5","server":"example.com","port":1080}]}'],
+    ['clash-yaml', 'proxies:\n  - { name: mock, type: socks5, server: example.com, port: 1080 }'],
+    ['clash-yaml', '{proxies: [{name: mock, type: socks5, server: example.com, port: 1080}]}'],
+  ])('parses %s and preserves the selected group', async (format, input) => {
+    expect(await parseSubscriptionContentAsync(input, 'mock')).toMatchObject({
+      format, nodes: [{ protocol: 'socks', groupId: 'mock', port: 1080 }], errors: [],
+    });
+  });
+
+  it.each(['   ', 'proxies: [', 'unknown format'])('returns the same errors as the sync parser for %j', async (input) => {
+    expect(await parseSubscriptionContentAsync(input)).toEqual(parseSubscriptionContent(input));
   });
 });

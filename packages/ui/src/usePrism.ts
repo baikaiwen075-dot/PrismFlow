@@ -1,4 +1,4 @@
-import { buildSingBoxConfig, createInitialState, filterNodes, MANUAL_GROUP_ID, normalizePersistedState, parseSubscriptionContent, parseSubscriptionUserInfo, proxyOutboundTag,
+import { createInitialState, filterNodes, MANUAL_GROUP_ID, normalizePersistedState,
   serializeProxyUri, type AppSettings, type CoreStatus, type PersistedState,
   type PlatformInfo, type ProxyNode, type RoutingRule, type ScenarioRule, type SubscriptionGroup, type UpdateProgressEvent } from '@prismflow/core'
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
@@ -250,6 +250,7 @@ export function usePrismController() {
     const version = /\b(?:v)?(\d+)\.(\d+)/.exec(detectedVersion ?? statusRef.current.coreVersion ?? '')
     const modern = version && (Number(version[1]) > 1 || (Number(version[1]) === 1 && Number(version[2]) >= 13))
     const runtimeSettings = native === 'android' ? { ...settings, tunEnabled: true } : settings
+    const { buildSingBoxConfig } = await import('@prismflow/core/singbox')
     const config = JSON.stringify(buildSingBoxConfig({ node, settings: runtimeSettings, rules, nodes, groups, scenarios, platform: native,
       schema: modern ? 'modern' : '1.11', hotSwitch: true, clashApiSecret: id() + id() }))
     if (statusRef.current.running) await bridge.restartProxy(node.id, config, settings)
@@ -261,8 +262,10 @@ export function usePrismController() {
     if (!current.nodes.some(({ id }) => id === node.id)) return
     let switched = false
     if (statusRef.current.running && bridge.selectNode) {
-      try { switched = await bridge.selectNode(node.id, proxyOutboundTag(node.id)) }
-      catch { /* An older bridge may reject the method. Restart below. */ }
+      try {
+        const { proxyOutboundTag } = await import('@prismflow/core/singbox')
+        switched = await bridge.selectNode(node.id, proxyOutboundTag(node.id))
+      } catch { /* An older bridge may reject the method. Restart below. */ }
     }
     if (switched) {
       receiveStatus({ ...statusRef.current, connecting: false, nodeId: node.id })
@@ -406,7 +409,8 @@ export function usePrismController() {
     const includeRegex = regex(group.filterRegex)
     const excludeRegex = regex(group.excludeRegex)
     const response = await bridge.fetchSubscription(group.url, group.userAgent)
-    const parsed = parseSubscriptionContent(response.body, group.id)
+    const { parseSubscriptionContentAsync, parseSubscriptionUserInfo } = await import('@prismflow/core/subscription-async')
+    const parsed = await parseSubscriptionContentAsync(response.body, group.id)
     if (!parsed.nodes.length) throw new UiError('noSubscriptionNodes')
     return { nodes: filterNodes(parsed.nodes, { includeRegex, excludeRegex }),
       usage: parseSubscriptionUserInfo(response.userInfoHeader), skipped: parsed.errors.length }

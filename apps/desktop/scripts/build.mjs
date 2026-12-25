@@ -1,9 +1,25 @@
 import { build } from 'esbuild';
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { copyFile, mkdir, writeFile } from 'node:fs/promises';
 import { deflateSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+if (process.platform === 'win32') {
+  const csc = ['Framework64', 'Framework']
+    .map((framework) => join(process.env.SystemRoot || 'C:\\Windows', 'Microsoft.NET', framework, 'v4.0.30319', 'csc.exe'))
+    .find(existsSync);
+  if (!csc) throw new Error('Cannot build prismflow-wininet.exe: .NET Framework 4.x csc.exe not found');
+  const src = join(root, 'src', 'native', 'prismflow-wininet.cs');
+  const bin = join(root, 'dist', 'bin');
+  const out = join(bin, 'prismflow-wininet.exe');
+  await mkdir(bin, { recursive: true });
+  execFileSync(csc, ['/nologo', '/optimize+', '/platform:anycpu', '/target:exe', `/out:${out}`, src],
+    { windowsHide: true, stdio: 'inherit' });
+}
+
 await build({
   absWorkingDir: root,
   entryPoints: { main: 'src/main/index.ts', preload: 'src/preload/index.ts' },

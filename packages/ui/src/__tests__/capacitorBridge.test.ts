@@ -30,53 +30,78 @@ it('forwards hot switches, boolean fallbacks and removable status pushes', async
   expect(remove).toHaveBeenCalledTimes(1)
 })
 
-describe('createCapacitorBridge probe batching', () => {
-  it('groups valid nodes into single-libbox batches and reports skipped nodes cleanly', async () => {
-    const valid = Array.from({ length: 18 }, (_, index) => {
-      const node = parseProxyUris(`vless://11111111-1111-1111-1111-111111111111@example.com:${443 + index}?security=tls#N${index + 1}`, 'manual').nodes[0]
-      return { ...node, id: `n-${index + 1}` }
-    })
-    const invalid = {
-      ...valid[0],
-      id: 'bad-1',
-      protocol: 'vless',
-      uuid: '11111111-1111-1111-1111-111111111111',
-      flow: 'unsupported-flow',
-    } satisfies ProxyNode
+interface ProbePool {
+  config: {
+    inbounds: Array<{ listen_port: number }>
+    experimental: { clash_api: { external_controller: string; secret: string } }
+    route: { final: string }
+  }
+  nodeIds: string[]
+  nodeTags: string[]
+  selectorTags: string[]
+}
+
+describe('createCapacitorBridge probe pools', () => {
+  const base = parseProxyUris('socks5://example.com:1080', 'manual').nodes[0]
+  const valid = Array.from({ length: 66 }, (_, index) => ({ ...base, id: 'n-' + (index + 1) }))
+  const invalid = { ...base, id: 'invalid', port: 0 } satisfies ProxyNode
+
+  it('chunks at 64, aligns skipped tags and combines immediate and native progress', async () => {
     const nodes = [invalid, ...valid]
     const progressEvents: TestBatchProgress[] = []
-
-    const testRealDelay = vi.fn(async (options: {
-      batchId: string
-      batches: Array<{ config: { inbounds: unknown[] }; nodeIds: string[] }>
-    }) => {
-      expect(options.batches).toHaveLength(2)
-      expect(options.batches[0].nodeIds).toHaveLength(15)
-      expect(options.batches[0].config.inbounds).toHaveLength(15)
-      expect(options.batches[1].nodeIds).toHaveLength(3)
-      expect(options.batches[1].config.inbounds).toHaveLength(3)
-      return {
-        results: options.batches.flatMap((batch) =>
-          batch.nodeIds.map((nodeId, idx) => ({
-            nodeId,
-            kind: 'realDelay' as const,
-            latencyMs: 120 + idx,
-          })),
-        ),
-      }
+    let emit!: (event: TestBatchProgress & { batchId: string }) => void
+    const testRealDelay = vi.fn(async ({ pools, batchId }: { pools: ProbePool[]; batchId: string }) => {
+      expect(progressEvents).toHaveLength(1)
+      expect(pools).toHaveLength(2)
+      const [first, second] = pools
+      expect(first.nodeIds).toEqual(valid.slice(0, 63).map(({ id }) => id))
+      expect(first.nodeTags).toEqual(Array.from({ length: 63 }, (_, i) => 'probe-node-' + (i + 2)))
+      expect(first.selectorTags).toEqual(['probe-sel-0', 'probe-sel-1', 'probe-sel-2', 'probe-sel-3'])
+      expect(first.config.inbounds.map(({ listen_port }) => listen_port)).toEqual([1, 2, 3, 4])
+      expect(first.config.route.final).toBe('probe-block')
+      const api = first.config.experimental.clash_api
+      expect(api.external_controller).toBe('127.0.0.1:5')
+      expect(api.secret).toBeTruthy()
+      expect(second.config.experimental.clash_api.secret).not.toEqual(api.secret)
+      expect(second.nodeIds).toEqual(['n-64', 'n-65', 'n-66'])
+      expect(second.config.inbounds).toHaveLength(3)
+      expect(second.config.experimental.clash_api.external_controller).toBe('127.0.0.1:4')
+      const results = pools.flatMap((pool) => pool.nodeIds.map((nodeId, idx) => ({
+        nodeId, kind: 'realDelay' as const, latencyMs: 120 + idx,
+      })))
+      emit({ batchId, kind: 'realDelay', completed: 66, total: 66, result: results[65] })
+      return { results: results.reverse() }
     })
-
     const bridge = createCapacitorBridge({
-      addListener: () => ({ remove: async () => {} }),
+      addListener: (_: string, listener: typeof emit) => { emit = listener; return { remove: async () => {} } },
       testRealDelay,
     } as never)
-
     const results = await bridge.testRealDelay(nodes, createDefaultSettings(), (event) => progressEvents.push(event))
     expect(testRealDelay).toHaveBeenCalledTimes(1)
-    expect(results).toHaveLength(19)
-    expect(results[0]).toMatchObject({ nodeId: 'bad-1', kind: 'realDelay', latencyMs: -1 })
+    expect(results).toHaveLength(67)
+    expect(results[0]).toMatchObject({ nodeId: 'invalid', kind: 'realDelay', latencyMs: -1 })
     expect(results[1]).toMatchObject({ nodeId: 'n-1', kind: 'realDelay', latencyMs: 120 })
-    expect(results[18]).toMatchObject({ nodeId: 'n-18', kind: 'realDelay', latencyMs: 122 })
-    expect(progressEvents[0]).toMatchObject({ kind: 'realDelay', completed: 1, total: 19 })
+    expect(results[66]).toMatchObject({ nodeId: 'n-66', kind: 'realDelay', latencyMs: 122 })
+    expect(progressEvents.map(({ completed, total }) => [completed, total])).toEqual([[1, 67], [67, 67]])
+  })
+
+  it.each([[0, 1], [1, 1], [1.9, 1], [9, 2]])('limits speed concurrency %s to %s', async (speedTestConcurrency, workers) => {
+    const testDownloadSpeed = vi.fn(async ({ pools }: { pools: ProbePool[] }) => {
+      expect(pools[0].selectorTags).toHaveLength(workers)
+      expect(pools[0].config.inbounds).toHaveLength(workers)
+      return { results: pools[0].nodeIds.map((nodeId) => ({ kind: 'speed', nodeId, bytesPerSecond: 10 })) }
+    })
+    const bridge = createCapacitorBridge({ testDownloadSpeed } as never)
+    const results = await bridge.testDownloadSpeed(valid.slice(0, 5), { ...createDefaultSettings(), speedTestConcurrency })
+    expect(testDownloadSpeed).toHaveBeenCalledTimes(1)
+    expect(results[4]).toMatchObject({ kind: 'speed', nodeId: 'n-5', bytesPerSecond: 10 })
+  })
+
+  it('does not start native probing when all nodes are invalid', async () => {
+    const testRealDelay = vi.fn()
+    const bridge = createCapacitorBridge({ testRealDelay } as never)
+    const results = await bridge.testRealDelay([invalid], createDefaultSettings())
+    expect(results[0]).toMatchObject({ latencyMs: -1, error: expect.any(String) })
+    expect(testRealDelay).not.toHaveBeenCalled()
   })
 })

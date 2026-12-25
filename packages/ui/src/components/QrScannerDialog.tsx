@@ -10,7 +10,7 @@ export function QrScannerDialog({
   initialHint,
   captureScreenQr,
 }: {
-  onDecoded: (text: string) => boolean
+  onDecoded: (text: string) => Promise<boolean> | boolean
   onClose: () => void
   initialHint?: string
   captureScreenQr: () => Promise<ScreenScanResult>
@@ -48,9 +48,9 @@ export function QrScannerDialog({
 
   useEffect(() => () => stopCamera(), [stopCamera])
 
-  const handleDecodedText = useCallback((raw: string) => {
+  const handleDecodedText = useCallback(async (raw: string) => {
     stopCamera()
-    if (onDecoded(raw)) {
+    if (await onDecoded(raw)) {
       onClose()
       return
     }
@@ -73,7 +73,7 @@ export function QrScannerDialog({
         setMessage(imageNotFound)
         return
       }
-      handleDecodedText(data)
+      await handleDecodedText(data)
     } catch {
       setIsError(true)
       setMessage(imageNotFound)
@@ -113,7 +113,7 @@ export function QrScannerDialog({
     try {
       const result = await captureScreenQr()
       if (result.status === 'decoded') {
-        handleDecodedText(result.data)
+        await handleDecodedText(result.data)
         return
       }
       if (result.status === 'cancelled') return
@@ -171,7 +171,7 @@ export function QrScannerDialog({
             const hit = await decodeQrFromCanvas(canvas, false).catch(() => null)
             if (streamRef.current !== stream) return
             if (hit) {
-              handleDecodedText(hit)
+              await handleDecodedText(hit)
               return
             }
           }

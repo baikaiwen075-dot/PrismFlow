@@ -409,6 +409,27 @@ export interface ProbeBatchConfigResult {
   skipped?: Array<{ nodeId: string; error: string }>;
 }
 
+export interface ProbePoolConfigOptions {
+  nodes: ProxyNode[];
+  workerPorts: number[];
+  clashApiPort: number;
+  clashApiSecret: string;
+  logLevel?: string;
+  schema?: SingBoxConfigOptions['schema'];
+  hysteria2DefaultUpMbps?: number;
+  hysteria2DefaultDownMbps?: number;
+}
+
+export interface ProbePoolConfigResult {
+  config: Record<string, unknown>;
+  nodeTags: Array<{ nodeId: string; tag: string }>;
+  selectorTags: string[];
+  workerPorts: number[];
+  clashApiPort: number;
+  clashApiSecret: string;
+  skipped?: Array<{ nodeId: string; error: string }>;
+}
+
 export interface CoreEngineAdapter {
   buildConfig(options: SingBoxConfigOptions): Record<string, unknown>;
   buildOutbound(

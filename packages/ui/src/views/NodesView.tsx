@@ -1,25 +1,26 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   ArrowDownUp, Camera, ChevronDown, ClipboardPaste, Copy, Ellipsis, FolderInput, Gauge, ImageUp,
   ListFilter, Monitor, Pencil, Plus, QrCode, Search, Zap,
 } from 'lucide-react'
 import {
-  deduplicateNodes, filterNodes, MANUAL_GROUP_ID, parseProxyUris, parseSubscriptionContent,
+  deduplicateNodes, filterNodes, MANUAL_GROUP_ID, parseProxyUris,
   removeInvalidNodes, serializeProxyUri, sortNodes,
   type NodeSortKey, type ProxyNode, type ProxyProtocol,
   type SortDirection, type TestBatchProgress,
 } from '@prismflow/core'
 import { createDemoNodes } from '../bridge/mockBridge'
-import { GroupManagerDialog } from '../components/GroupManagerDialog'
-import { NodeEditor } from '../components/NodeEditor'
-import { QrScannerDialog } from '../components/QrScannerDialog'
-import { ShareDialog } from '../components/ShareDialog'
 import { Button, Confirm, Empty, Modal, PageTitle, Progress } from '../components/ui'
 import type { Translate } from '../i18n'
 import { groupName, id, protocols } from '../model'
 import { runProbeBatch } from '../probeBatch'
 import { captureAndDecodeScreenQr, decodeQrFromDataUrl, decodeQrFromImageBlob, type ScreenScanResult } from '../qr/decoder'
 import { usePrism } from '../usePrism'
+
+const GroupManagerDialog = lazy(() => import('../components/GroupManagerDialog').then((m) => ({ default: m.GroupManagerDialog })))
+const NodeEditor = lazy(() => import('../components/NodeEditor').then((m) => ({ default: m.NodeEditor })))
+const QrScannerDialog = lazy(() => import('../components/QrScannerDialog').then((m) => ({ default: m.QrScannerDialog })))
+const ShareDialog = lazy(() => import('../components/ShareDialog').then((m) => ({ default: m.ShareDialog })))
 
 const sorts = ['name', 'protocol', 'realDelay', 'speed'] as const satisfies readonly NodeSortKey[]
 type Sort = (typeof sorts)[number]
@@ -127,9 +128,10 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
     return prism.saveNode(node)
   }
 
-  const importText = useCallback((input: string) => {
+  const importText = useCallback(async (input: string) => {
     const targetGroupId = atomicGroup || state.groups[0]?.id || MANUAL_GROUP_ID
-    const parsed = parseSubscriptionContent(input, targetGroupId)
+    const { parseSubscriptionContentAsync } = await import('@prismflow/core/subscription-async')
+    const parsed = await parseSubscriptionContentAsync(input, targetGroupId)
     const result = parsed.format === 'unknown' ? parseProxyUris(input, targetGroupId) : parsed
     if (!result.nodes.length) return false
     commit((current) => ({ ...current, nodes: [...current.nodes, ...result.nodes] }))
@@ -154,7 +156,7 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
     try {
       const result = await captureScreenQr()
       if (result.status === 'decoded') {
-        if (!importText(result.data)) {
+        if (!(await importText(result.data))) {
           setQrDialog({ hint: t('qrNoValidNodes') })
         }
         return
@@ -177,7 +179,7 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
     setQrBusy(true)
     try {
       const data = await bridge.scanNativeQr('camera')
-      if (data?.trim() && !importText(data)) setNotice({ key: 'qrNoValidNodes', error: true })
+      if (data?.trim() && !(await importText(data))) setNotice({ key: 'qrNoValidNodes', error: true })
     } catch {
       setNotice({ key: 'qrCameraUnsupported', error: true })
     } finally {
@@ -196,7 +198,7 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
         setQrDialog({ hint: notFound })
         return
       }
-      if (!importText(data)) {
+      if (!(await importText(data))) {
         setQrDialog({ hint: t('qrNoValidNodes') })
       }
     } catch {
@@ -261,15 +263,15 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
   async function importClipboard() {
     try {
       const value = await bridge.readClipboard()
-      if (importText(value)) return
+      if (await importText(value)) return
       setPaste(value)
     } catch { setPaste('') }
     setPasteError(false)
   }
 
-  function submitPaste(event: FormEvent<HTMLFormElement>) {
+  async function submitPaste(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (paste && importText(paste)) setPaste(undefined)
+    if (paste && await importText(paste).catch(() => false)) setPaste(undefined)
     else setPasteError(true)
   }
 
@@ -494,9 +496,11 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
       </Empty>}
     </div>
 
-    {editor && <NodeEditor node={editor.node} groupId={atomicGroup || undefined} onSave={saveNode} onClose={() => setEditor(undefined)} />}
-    {groupManagerOpen && <GroupManagerDialog onClose={() => setGroupManagerOpen(false)} />}
-    {qrDialog && <QrScannerDialog initialHint={qrDialog.hint} captureScreenQr={captureScreenQr} onDecoded={importText} onClose={() => setQrDialog(null)} />}
+    <Suspense fallback={null}>
+      {editor && <NodeEditor node={editor.node} groupId={atomicGroup || undefined} onSave={saveNode} onClose={() => setEditor(undefined)} />}
+      {groupManagerOpen && <GroupManagerDialog onClose={() => setGroupManagerOpen(false)} />}
+      {qrDialog && <QrScannerDialog initialHint={qrDialog.hint} captureScreenQr={captureScreenQr} onDecoded={importText} onClose={() => setQrDialog(null)} />}
+    </Suspense>
 
     {actions && <Modal title={actions.name} onClose={() => setActions(undefined)}>
       <div className="action-list">
@@ -519,7 +523,9 @@ export function NodesView({ isActiveView = true }: { isActiveView?: boolean }) {
       </div>
     </Modal>}
 
-    {share !== undefined && <ShareDialog uri={share} onClose={() => setShare(undefined)} />}
+    <Suspense fallback={null}>
+      {share !== undefined && <ShareDialog uri={share} onClose={() => setShare(undefined)} />}
+    </Suspense>
 
     {paste !== undefined && <Modal title={t('paste')} onClose={() => setPaste(undefined)}>
       <form onSubmit={submitPaste}>

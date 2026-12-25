@@ -13,11 +13,41 @@ const synthetic = (count: number) => Array.from({ length: count }, (_, i) => nod
 
 function proxyStub(handle: RequestListener, onConnect?: (authority: string, firstByte: number) => void) {
   const stop = vi.fn();
+  const selected = new Map<number, string>();
+  const switches: Array<[string, string]> = [];
+  const versions = vi.fn();
   const start = vi.fn(async (config: string, ports: number[]) => {
-    const { inbounds } = JSON.parse(config) as { inbounds: { listen: string; listen_port: number }[] };
-    expect(inbounds.map((inbound) => inbound.listen_port)).toEqual(ports);
+    const { inbounds, experimental } = JSON.parse(config) as {
+      inbounds: { listen: string; listen_port: number }[];
+      experimental: { clash_api: { external_controller: string; secret: string } };
+    };
+    const workers = ports.slice(0, -1);
+    const apiPort = ports[workers.length];
+    const { external_controller, secret } = experimental.clash_api;
+    expect(external_controller).toBe(`127.0.0.1:${apiPort}`);
+    expect(secret).toBeTruthy();
+    expect(inbounds.map((inbound) => inbound.listen_port)).toEqual(workers);
     expect(inbounds.every((inbound) => inbound.listen === '127.0.0.1')).toBe(true);
-    const servers = await Promise.all(ports.map(async (port) => {
+    const api = httpServer((req, res) => {
+      if (req.headers.authorization !== `Bearer ${secret}`) { res.writeHead(401).end(); return; }
+      if (req.method === 'GET' && req.url === '/version') {
+        versions();
+        res.end('{}');
+        return;
+      }
+      const path = req.url?.match(/^\/proxies\/(probe-sel-(\d+))$/);
+      if (req.method !== 'PUT' || !path) { res.writeHead(400).end(); return; }
+      let body = '';
+      req.setEncoding('utf8').on('data', (chunk: string) => { body += chunk; });
+      req.on('end', () => {
+        const { name } = JSON.parse(body) as { name: string };
+        selected.set(workers[Number(path[2])], name);
+        switches.push([path[1], name]);
+        res.writeHead(204).end();
+      });
+    });
+    await listen(api, apiPort);
+    const servers = await Promise.all(workers.map(async (port) => {
       const server = httpServer(handle);
       server.on('connect', (req, socket, head) => {
         socket.on('error', () => {});
@@ -32,6 +62,7 @@ function proxyStub(handle: RequestListener, onConnect?: (authority: string, firs
       await listen(server, port);
       return server;
     }));
+    servers.push(api);
     let resolve!: () => void;
     const closed = new Promise<Record<string, never>>((finish) => { resolve = () => finish({}); });
     return {
@@ -44,7 +75,7 @@ function proxyStub(handle: RequestListener, onConnect?: (authority: string, firs
       },
     };
   });
-  return { runner: new ProbeRunner(start), start, stop };
+  return { runner: new ProbeRunner(start), start, stop, selected, switches, versions };
 }
 
 describe('ProbeRunner', () => {
@@ -74,6 +105,93 @@ describe('ProbeRunner', () => {
       () => { void runner.cancelTests(); });
     expect(runner.hasActiveTests()).toBe(false);
     expect(cancelled.map(({ nodeId }) => nodeId)).toEqual(['first']);
+  });
+
+  it('uses eight selectors and one controller for 48 nodes without reusing sockets between nodes', async () => {
+    const requests = new Map<string, unknown[]>();
+    const { runner, start, stop, selected, versions, switches } = proxyStub((req, res) => {
+      const tag = selected.get(req.socket.localPort!) ?? 'unselected';
+      requests.set(tag, [...(requests.get(tag) ?? []), req.socket]);
+      res.writeHead(204).end();
+    });
+    const nodes = synthetic(48);
+    const results = await runner.testRealDelay(nodes, { ...createDefaultSettings(), delayTestConcurrency: 8 });
+    expect(start).toHaveBeenCalledOnce();
+    expect(new Set(start.mock.calls[0][1]).size).toBe(9);
+    expect(versions).toHaveBeenCalledOnce();
+    expect(stop).toHaveBeenCalledOnce();
+    expect(results.map(({ nodeId }) => nodeId)).toEqual(nodes.map(({ id }) => id));
+    expect(results.every((result) => !result.error)).toBe(true);
+    expect(new Set(switches.map(([selector]) => selector))).toEqual(
+      new Set(Array.from({ length: 8 }, (_, i) => `probe-sel-${i}`)),
+    );
+    expect(switches.map(([, tag]) => tag).sort()).toEqual(nodes.map((_, i) => `probe-node-${i + 1}`).sort());
+    expect(requests.size).toBe(nodes.length);
+    expect(new Set([...requests.values()].flat()).size).toBe(nodes.length);
+    for (const [tag, sockets] of requests) {
+      expect(tag).toMatch(/^probe-node-/);
+      expect(sockets).toHaveLength(2);
+      expect(sockets[0]).toBe(sockets[1]);
+    }
+  });
+
+  it('keeps selector positions when a skipped entry repeats a valid ID', async () => {
+    const { runner, start, switches } = proxyStub((_req, res) => { res.writeHead(204).end(); });
+    const nodes = [node('repeat', 0), node('repeat', 1080), node('last', 1081)];
+    const results = await runner.testRealDelay(nodes, { ...createDefaultSettings(), delayTestConcurrency: 8 });
+    expect(start.mock.calls[0][1]).toHaveLength(3);
+    expect(results.map(({ error }) => !!error)).toEqual([true, false, false]);
+    expect(switches.map(([, tag]) => tag).sort()).toEqual(['probe-node-2', 'probe-node-3']);
+  });
+
+  it('uses two ports for serial speed tests and isolates one failed switch', async () => {
+    const handle = vi.fn<RequestListener>((_req, res) => { res.end('mock'); });
+    const { start, stop } = proxyStub(handle);
+    const select = vi.fn(async (_endpoint: unknown, _selector: string, tag: string) => {
+      if (tag === 'probe-node-2') throw new Error('selector unavailable');
+    });
+    const runner = new ProbeRunner(start, undefined, select);
+    const results = await runner.testDownloadSpeed(synthetic(4), {
+      ...createDefaultSettings(), speedTestConcurrency: 1, speedTestUrl: 'http://example.com/download',
+    });
+    expect(start).toHaveBeenCalledOnce();
+    expect(start.mock.calls[0][1]).toHaveLength(2);
+    expect(select.mock.calls.map(([, selector, tag]) => [selector, tag])).toEqual(
+      [1, 2, 3, 4].map((i) => ['probe-sel-0', `probe-node-${i}`]),
+    );
+    expect(handle).toHaveBeenCalledTimes(3);
+    expect(results.map((result) => result.error)).toEqual([undefined, 'selector unavailable', undefined, undefined]);
+    expect(results[1]).toMatchObject({ nodeId: '1', bytesPerSecond: 0 });
+    expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it('aborts outstanding selector switches and releases the core without starting more work', async () => {
+    const handle = vi.fn();
+    const { start, stop } = proxyStub(handle);
+    const select = vi.fn((_endpoint: unknown, _selector: string, _tag: string, signal: AbortSignal) =>
+      new Promise<void>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })));
+    const ready = vi.fn(async () => true);
+    const runner = new ProbeRunner(start, undefined, select, ready);
+    const progress = vi.fn();
+    const batch = runner.testRealDelay(synthetic(300), { ...createDefaultSettings(), delayTestConcurrency: 2 }, progress);
+    await expect.poll(() => select.mock.calls.length).toBe(2);
+    await runner.cancelTests();
+    expect(await batch).toEqual([]);
+    expect(handle).not.toHaveBeenCalled();
+    expect(progress).not.toHaveBeenCalled();
+    expect(start).toHaveBeenCalledOnce();
+    expect(ready).toHaveBeenCalledOnce();
+    expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it('limits a pool to 256 nodes and 32 workers, trimming workers for the final chunk', async () => {
+    const start = vi.fn(async (_config: string, _ports: number[]) => { throw new Error('fixture launch'); });
+    const runner = new ProbeRunner(start);
+    const results = await runner.testRealDelay(synthetic(258), { ...createDefaultSettings(), delayTestConcurrency: 70 });
+    expect(results).toHaveLength(258);
+    expect(start.mock.calls.map(([, ports]) => ports.length)).toEqual([33, 3]);
+    const secrets = start.mock.calls.map(([json]) => JSON.parse(json).experimental.clash_api.secret);
+    expect(secrets[0]).not.toBe(secrets[1]);
   });
 
   it('measures HTTP response-header timing through the proxy with bounded concurrency', async () => {

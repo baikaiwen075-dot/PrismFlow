@@ -1,10 +1,12 @@
-import { useRef, useState } from 'react'
+import { lazy, Suspense, useRef, useState } from 'react'
 import type { PersistedState } from '@prismflow/core'
 import { exportBackup, parseBackup, repairState } from '../backup'
 import { UiError, usePrism } from '../usePrism'
 import { SettingsRow } from './SettingsRow'
 import { Button, Confirm, Modal, Panel, Switch } from './ui'
-import { WebDavModal, webdavSyncTime } from './WebDavModal'
+import { webdavSyncTime } from './webdavTime'
+
+const WebDavModal = lazy(() => import('./WebDavModal').then((m) => ({ default: m.WebDavModal })))
 
 const filename = 'prismflow-backup.json'
 
@@ -83,8 +85,10 @@ export function BackupCard({ onApplied }: { onApplied: () => void }) {
       event.target.value = ''
       void readBackup(file)
     }} />
-    {webdavOpen && <WebDavModal onClose={() => setWebdavOpen(false)}
-      onRestore={(state) => setBackup({ state, cloud: true })} />}
+    <Suspense fallback={null}>
+      {webdavOpen && <WebDavModal onClose={() => setWebdavOpen(false)}
+        onRestore={(state) => setBackup({ state, cloud: true })} />}
+    </Suspense>
     {repairOpen && <Confirm message={t('confirmRepairStorage') + (status.running ? ' ' + t('restoreDisconnectsProxy') : '')}
       onClose={() => setRepairOpen(false)} onConfirm={() => apply(repairState(state), true)} />}
     {backup && <Modal title={t('restoreConfig')} onClose={() => { if (!busy) setBackup(undefined) }}>

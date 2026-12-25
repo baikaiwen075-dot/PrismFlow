@@ -52,9 +52,17 @@ export class ClashApiClient {
     return response;
   }
 
-  async selectProxy(group: string, name: string): Promise<void> {
+  async ready(signal: AbortSignal): Promise<boolean> {
+    const response = await this.request('/version', 'GET', AbortSignal.any([signal, AbortSignal.timeout(500)]));
+    await response.body?.cancel();
+    return response.ok;
+  }
+
+  async selectProxy(group: string, name: string, signal?: AbortSignal): Promise<void> {
     if (!group.trim() || group === '.' || group === '..' || !name.trim()) throw new Error('Invalid proxy group or name');
-    const response = await this.request(`/proxies/${encodeURIComponent(group)}`, 'PUT', AbortSignal.timeout(5000), { name });
+    const timeout = AbortSignal.timeout(5000);
+    const response = await this.request(`/proxies/${encodeURIComponent(group)}`, 'PUT',
+      signal ? AbortSignal.any([signal, timeout]) : timeout, { name });
     await response.body?.cancel();
   }
 

@@ -145,9 +145,7 @@ internal object AppUpdater {
             }
 
             val assets = release.optJSONArray("assets")
-            var apkName: String? = null
-            var apkUrl: String? = null
-            var apkSize = 0L
+            val candidates = mutableListOf<ApkAssetCandidate>()
             var checksumUrl: String? = null
 
             if (assets != null) {
@@ -158,18 +156,14 @@ internal object AppUpdater {
                     if (!isRepoReleaseDownloadUrl(url, repo)) continue
                     if (name == "SHA256SUMS.txt") {
                         checksumUrl = url
-                    } else if (name.endsWith(".apk", ignoreCase = true) &&
-                        !name.contains("debug", ignoreCase = true) && !name.contains("unsigned", ignoreCase = true)) {
-                        if (apkUrl == null) {
-                            apkName = name
-                            apkUrl = url
-                            apkSize = asset.optLong("size", 0L).coerceAtLeast(0L)
-                        }
+                    } else {
+                        candidates += ApkAssetCandidate(name, url, asset.optLong("size", 0L).coerceAtLeast(0L))
                     }
                 }
             }
-            val targetName = checkNotNull(apkName) { "No signed Android release APK found in release v$latestVersion" }
-            val targetUrl = checkNotNull(apkUrl) { "No Android APK download URL found" }
+            val (targetName, targetUrl, apkSize) = checkNotNull(selectApkAsset(candidates, Build.SUPPORTED_ABIS.toList())) {
+                "No signed Android release APK found in release v$latestVersion"
+            }
             val sumsUrl = checkNotNull(checksumUrl) { "Release v$latestVersion is missing SHA256SUMS.txt" }
 
             onProgress("verifying", 0, apkSize, 0, null)

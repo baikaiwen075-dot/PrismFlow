@@ -1,5 +1,9 @@
-import { buildProbeBatchConfig, isValidGithubRepo, isValidHttpsUrl, normalizePersistedState, parseGithubRelease, type AppSettings,
+import { isValidGithubRepo, isValidHttpsUrl, normalizePersistedState, parseGithubRelease, type AppSettings,
   type PrismBridge, type ProxyNode, type TestBatchProgress, type NodeTestResult } from '@prismflow/core'
+
+function probeSecret(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(24)), (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
 
 interface ListenerHandle { remove(): Promise<void> }
 type NativeMethod = Exclude<keyof PrismBridge, 'onTraffic' | 'onLog' | 'onUpdateProgress' | 'onStatusChange' | 'onStateChange' | 'getTelemetrySnapshot'>
@@ -44,8 +48,10 @@ export function createCapacitorBridge(plugin: NativePlugin): PrismBridge {
     settings: AppSettings,
     onProgress?: (progress: TestBatchProgress) => void,
   ): Promise<NodeTestResult[]> => {
-    const maxBatchPorts = 16
-    const batches: Array<{ config: Record<string, unknown>; nodeIds: string[] }> = []
+    const { buildProbePoolConfig } = await import('@prismflow/core/singbox')
+    const maxPoolNodes = 64
+    const concurrency = kind === 'speed' ? settings.speedTestConcurrency : settings.delayTestConcurrency
+    const pools: Array<{ config: Record<string, unknown>; nodeIds: string[]; nodeTags: string[]; selectorTags: string[] }> = []
     const failures = new Map<string, NodeTestResult>()
     let completed = 0
     const recordFailure = (nodeId: string, reason: string) => {
@@ -55,22 +61,28 @@ export function createCapacitorBridge(plugin: NativePlugin): PrismBridge {
       failures.set(nodeId, result)
       onProgress?.({ kind, completed: ++completed, total: nodes.length, result })
     }
-    for (let index = 0; index < nodes.length; index += maxBatchPorts) {
-      const chunk = nodes.slice(index, index + maxBatchPorts)
+    for (let index = 0; index < nodes.length; index += maxPoolNodes) {
+      const chunk = nodes.slice(index, index + maxPoolNodes)
       try {
-        const built = buildProbeBatchConfig({
+        const workerCount = Math.min(chunk.length, kind === 'speed' ? 2 : 4, Math.max(1, Math.floor(concurrency) || 1))
+        const built = buildProbePoolConfig({
           nodes: chunk,
-          startPort: 1,
+          schema: '1.11',
+          workerPorts: Array.from({ length: workerCount }, (_, w) => w + 1),
+          clashApiPort: workerCount + 1,
+          clashApiSecret: probeSecret(),
           hysteria2DefaultUpMbps: settings.hysteria2DefaultUpMbps,
           hysteria2DefaultDownMbps: settings.hysteria2DefaultDownMbps,
         })
         for (const skipped of built.skipped ?? []) {
           recordFailure(skipped.nodeId, skipped.error || 'Unsupported node configuration')
         }
-        if (built.portMap.length > 0) {
-          batches.push({
+        if (built.nodeTags.length > 0) {
+          pools.push({
             config: built.config,
-            nodeIds: built.portMap.map(({ nodeId }) => nodeId),
+            nodeIds: built.nodeTags.map(({ nodeId }) => nodeId),
+            nodeTags: built.nodeTags.map(({ tag }) => tag),
+            selectorTags: built.selectorTags,
           })
         }
       } catch (error) {
@@ -78,10 +90,10 @@ export function createCapacitorBridge(plugin: NativePlugin): PrismBridge {
         for (const node of chunk) recordFailure(node.id, reason)
       }
     }
-    if (!batches.length) {
+    if (!pools.length) {
       return nodes.map((node) => failures.get(node.id)!)
     }
-    const nativeResults = await test(method, { settings, batches }, onProgress
+    const nativeResults = await test(method, { settings, pools }, onProgress
       ? (progress) => onProgress({ ...progress, completed: failures.size + progress.completed, total: nodes.length })
       : undefined)
     const byId = new Map<string, NodeTestResult>(failures)

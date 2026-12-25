@@ -1,13 +1,22 @@
 {
   "name": "@prismflow/core",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "type": "module",
+  "sideEffects": false,
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./subscription-async": {
+      "types": "./dist/parsers/subscription-async.d.ts",
+      "import": "./dist/parsers/subscription-async.js"
+    },
+    "./singbox": {
+      "types": "./dist/singbox/compiler.d.ts",
+      "import": "./dist/singbox/compiler.js"
     }
   },
   "scripts": {

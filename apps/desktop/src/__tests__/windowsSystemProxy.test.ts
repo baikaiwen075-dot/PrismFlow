@@ -1,7 +1,11 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  buildNativeApplyPayload, type ProxyValues, runWinInetHelper,
   adminScript, DEFAULT_SYSTEM_PROXY_BYPASS, formatBypass, readProxyScript, WindowsSystemProxy, writeProxyScript,
 } from '../main/services/windowsSystemProxy';
 import { winInetInterop } from '../main/services/winInet';
@@ -227,4 +231,86 @@ describe('WindowsSystemProxy', () => {
     expect(await readdir(dir)).toEqual([]);
     expect(await proxy.checkAdminPrivileges()).toBe(true);
   });
+});
+
+describe('WinINET helper', () => {
+  const encode = (value: string) => Buffer.from(value, 'utf8').toString('base64');
+
+  it('clears PAC and automatic detection for manual set and clear', () => {
+    const pac = 'https://example.com/proxy.pac';
+    const server = '127.0.0.1:8080';
+    const bypass = formatBypass(['::1', 'example.com']);
+    expect(buildNativeApplyPayload({
+      ProxyEnable: 1, ProxyServer: server, ProxyOverride: bypass, AutoConfigURL: pac, AutoDetect: true,
+    }, false).split('\n')).toEqual([
+      'flags=3', `connServer=${encode(server)}`, `connBypass=${encode('[::1];example.com')}`, 'connPac=',
+      'flat.ProxyEnable=set:1', `flat.ProxyServer=set:${encode(server)}`, `flat.ProxyOverride=set:${encode(bypass)}`,
+      'flat.AutoConfigURL=del',
+    ]);
+    expect(buildNativeApplyPayload({ ProxyEnable: 0, AutoConfigURL: pac }, false).split('\n')).toEqual([
+      'flags=1', 'connServer=', 'connBypass=', 'connPac=', 'flat.ProxyEnable=set:0',
+      'flat.ProxyServer=del', 'flat.ProxyOverride=del', 'flat.AutoConfigURL=del',
+    ]);
+  });
+
+  it('restores legacy WPAD and brackets IPv6 without changing the original flat keys', () => {
+    const values = { ProxyEnable: 1, ProxyOverride: '::1;example.com', AutoConfigURL: 'https://example.com/测试.pac' };
+    expect(buildNativeApplyPayload(values, true).split('\n')).toEqual([
+      'flags=7', 'preserveAutoDetect=1', 'connServer=', `connBypass=${encode('[::1];example.com')}`,
+      `connPac=${encode(values.AutoConfigURL)}`, 'flat.ProxyEnable=set:1', 'flat.ProxyServer=del',
+      `flat.ProxyOverride=set:${encode(values.ProxyOverride)}`, `flat.AutoConfigURL=set:${encode(values.AutoConfigURL)}`,
+    ]);
+    for (const AutoDetect of [true, false, 1, 0] as const) {
+      const payload = buildNativeApplyPayload({ ...values, AutoDetect }, true);
+      expect(payload.split('\n')[0]).toBe(AutoDetect ? 'flags=15' : 'flags=7');
+      expect(payload).not.toContain('preserveAutoDetect');
+    }
+  });
+
+  it('preserves an independent connection, a disabled PAC, empty and absent flat values', () => {
+    const pac = 'https://example.com/proxy.pac';
+    const payload = buildNativeApplyPayload({
+      ProxyOverride: '', Connection: { Flags: 9, ProxyServer: null, ProxyOverride: '::1', AutoConfigURL: pac },
+    }, true);
+    expect(payload.split('\n')).toEqual([
+      'flags=9', 'connServer=', `connBypass=${encode('[::1]')}`, `connPac=${encode(pac)}`,
+      'flat.ProxyEnable=del', 'flat.ProxyServer=del', 'flat.ProxyOverride=set:', 'flat.AutoConfigURL=del',
+    ]);
+  });
+
+  it('rejects malformed backups before invoking the helper', () => {
+    expect(() => buildNativeApplyPayload({ ProxyEnable: 1.5 }, true)).toThrow('Invalid ProxyEnable');
+    expect(() => buildNativeApplyPayload({ ProxyServer: 'example.com\0' }, true)).toThrow('Invalid ProxyServer');
+    expect(() => buildNativeApplyPayload({
+      Connection: { Flags: -1, ProxyServer: null, ProxyOverride: null, AutoConfigURL: null },
+    }, true)).toThrow('Invalid WinINet');
+  });
+
+  const source = fileURLToPath(new URL('../native/prismflow-wininet.cs', import.meta.url));
+  it('keeps the audited interop identical in both implementations', async () => {
+    const interop = winInetInterop.slice(winInetInterop.indexOf('using System;'), winInetInterop.lastIndexOf("'@"));
+    expect((await readFile(source, 'utf8')).replace(/\r\n/g, '\n')).toContain(interop.replace(/\r\n/g, '\n'));
+  });
+
+  it.runIf(process.platform === 'win32')('checks native layout, admin status and the read-only snapshot', async () => {
+    let helper = fileURLToPath(new URL('../../dist/bin/prismflow-wininet.exe', import.meta.url));
+    if (!existsSync(helper)) {
+      const compiler = ['Framework64', 'Framework']
+        .map((framework) => join(process.env.SystemRoot || 'C:\\Windows', 'Microsoft.NET', framework, 'v4.0.30319', 'csc.exe'))
+        .find(existsSync);
+      if (!compiler) throw new Error('Missing .NET Framework compiler');
+      helper = join(await temporaryDirectory(), 'prismflow-wininet.exe');
+      execFileSync(compiler, ['/nologo', '/optimize+', '/platform:anycpu', '/target:exe', `/out:${helper}`, source],
+        { windowsHide: true });
+    }
+    const layout = (await runWinInetHelper(helper, 'layout')).trim().split(/\s+/).map(Number);
+    expect(layout).toEqual(layout[0] === 8 ? [8, 8, 16, 8, 32, 24] : [4, 8, 12, 4, 20, 16]);
+    expect((await runWinInetHelper(helper, 'is-admin')).trim()).toMatch(/^(true|false)$/);
+    // Validate without ever printing system proxy values or executing a write.
+    const json = await runWinInetHelper(helper, 'read');
+    const values = JSON.parse(json) as ProxyValues;
+    expect(typeof values.Connection?.Flags).toBe('number');
+    expect(values.AutoDetect).toBe(Boolean((values.Connection?.Flags ?? 0) & 8));
+    expect(() => buildNativeApplyPayload(values, true)).not.toThrow();
+  }, 60_000);
 });

@@ -89,15 +89,25 @@ jobs:
       - run: npm run sync
         working-directory: apps/android
       - run: test -s apps/android/android/app/src/main/assets/public/index.html
+      - uses: actions/cache@v4
+        id: libbox-cache
+        with:
+          path: apps/android/android/app/libs/libbox.aar
+          key: libbox-android-v1.11.15-${{ hashFiles('apps/android/scripts/fetch-libbox.sh') }}
       - uses: actions/setup-go@v5
+        if: steps.libbox-cache.outputs.cache-hit != 'true'
         with:
           go-version: '1.24.x'
           cache: false
       - uses: actions/setup-java@v4
+        if: steps.libbox-cache.outputs.cache-hit != 'true'
         with:
           distribution: temurin
           java-version: '17'
-      - name: Install Android SDK 35 and NDK
+      - name: Install Android SDK 35 and optional NDK
+        shell: bash
+        env:
+          LIBBOX_CACHE_HIT: ${{ steps.libbox-cache.outputs.cache-hit }}
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           SDKMANAGER="$(command -v sdkmanager || echo "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager")"
@@ -106,10 +116,16 @@ jobs:
             exit 1
           fi
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.0.13004108'
+          packages=('platforms;android-35' 'build-tools;35.0.0')
+          if [[ "$LIBBOX_CACHE_HIT" != 'true' ]]; then
+            packages+=('ndk;28.0.13004108')
+            echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/28.0.13004108" >> "$GITHUB_ENV"
+          fi
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "${packages[@]}"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/28.0.13004108" >> "$GITHUB_ENV"
       - run: bash apps/android/scripts/fetch-libbox.sh
+        if: steps.libbox-cache.outputs.cache-hit != 'true'
+      - run: test -s apps/android/android/app/libs/libbox.aar
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -126,6 +142,10 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          verify_and_copy() {
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$1"
+            cp "$1" "$GITHUB_WORKSPACE/$2"
+          }
           if [[ -n ${ANDROID_KEYSTORE_BASE64//[[:space:]]/} &&
                 -n ${ANDROID_KEYSTORE_PASSWORD//[[:space:]]/} &&
                 -n ${ANDROID_KEY_ALIAS//[[:space:]]/} &&
@@ -136,15 +156,16 @@ jobs:
             test -s "$ANDROID_KEYSTORE_PATH"
             unset ANDROID_KEYSTORE_BASE64
             gradle --no-daemon :app:testDebugUnitTest :app:assembleRelease
-            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify app/build/outputs/apk/release/app-release.apk
-            cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/PrismFlow-android.apk"
+            verify_and_copy app/build/outputs/apk/release/app-arm64-v8a-release.apk PrismFlow-android-arm64-v8a.apk
+            verify_and_copy app/build/outputs/apk/release/app-armeabi-v7a-release.apk PrismFlow-android-armeabi-v7a.apk
+            verify_and_copy app/build/outputs/apk/release/app-universal-release.apk PrismFlow-android.apk
           elif [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
             echo "::error::ANDROID_KEYSTORE_* secrets are required for tagged releases; refusing to publish an ephemerally signed debug APK."
             exit 1
           else
             echo "::warning::ANDROID_KEYSTORE_* secrets not configured; building CI-only debug APK."
             gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
-            cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/PrismFlow-android-debug.apk"
+            verify_and_copy app/build/outputs/apk/debug/app-universal-debug.apk PrismFlow-android-debug.apk
           fi
       - name: Remove Android signing keystore
         if: always()

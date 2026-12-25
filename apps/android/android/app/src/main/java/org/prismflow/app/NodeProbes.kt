@@ -14,8 +14,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.ResponseBody
 import org.json.JSONObject
 import java.io.IOException
@@ -150,6 +152,90 @@ internal object NodeProbes {
                 probeOverPort(port, url, timeout, speed)
             }
         }
+
+    private suspend fun selectProxy(client: OkHttpClient, port: Int, secret: String, selector: String, tag: String) {
+        val payload = JSONObject().put("name", tag).toString()
+        val request = Request.Builder()
+            .url("http://127.0.0.1:$port/proxies/$selector")
+            .header("Authorization", "Bearer $secret")
+            .put(payload.toRequestBody("application/json".toMediaType()))
+            .build()
+        val call = client.newCall(request)
+        withCancellationHook({ call.cancel() }) {
+            call.execute().use { check(it.isSuccessful) { "Selector switch failed" } }
+        }
+    }
+
+    suspend fun runPool(
+        context: Context,
+        pool: JSONObject,
+        url: URL,
+        timeout: Int,
+        speed: Boolean,
+        concurrency: Int,
+        onResult: suspend (nodeId: String, result: JSONObject) -> Unit,
+    ): List<JSONObject> = probeMutex.withLock {
+        val nodeIds = pool.getJSONArray("nodeIds").strings()
+        val nodeTags = pool.getJSONArray("nodeTags").strings()
+        val selectors = pool.getJSONArray("selectorTags").strings()
+        val config = JSONObject(pool.getJSONObject("config").toString())
+        val api = config.getJSONObject("experimental").getJSONObject("clash_api")
+        val secret = api.get("secret") as String
+        val inbounds = config.getJSONArray("inbounds")
+        val ports = patchProbePoolPorts(
+            nodeIds, nodeTags, selectors,
+            List(inbounds.length()) { i ->
+                val inbound = inbounds.getJSONObject(i)
+                ProbeInbound(inbound.getString("type"), inbound.getString("listen"), inbound.getInt("listen_port"))
+            },
+            api.getString("external_controller"), secret, ::allocatePorts,
+        )
+        ports.workerPorts.forEachIndexed { i, port -> inbounds.getJSONObject(i).put("listen_port", port) }
+        api.put("external_controller", ports.controller)
+
+        val kind = if (speed) "speed" else "realDelay"
+        val workers = minOf(selectors.size, concurrency.coerceIn(1, if (speed) 2 else 4))
+        val results = arrayOfNulls<JSONObject>(nodeIds.size)
+        val cursor = AtomicInteger()
+        val client = baseClient.newBuilder().proxy(Proxy.NO_PROXY)
+            .connectionPool(ConnectionPool(workers, 5, TimeUnit.SECONDS))
+            .callTimeout(2, TimeUnit.SECONDS).build()
+        LibboxAdapter.start(context, config.toString()).use {
+            try {
+                waitForPort(ports.clashApiPort)
+                waitForPort(ports.workerPorts.first())
+                coroutineScope {
+                    List(workers) { w ->
+                        async(Dispatchers.IO) {
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val index = cursor.getAndIncrement()
+                                if (index >= nodeIds.size) break
+                                val nodeId = nodeIds[index]
+                                val result = try {
+                                    selectProxy(client, ports.clashApiPort, secret, selectors[w], nodeTags[index])
+                                    currentCoroutineContext().ensureActive()
+                                    probeOverPort(ports.workerPorts[w], url, timeout, speed)
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (_: Exception) {
+                                    currentCoroutineContext().ensureActive()
+                                    JSONObject().put("error", "Probe failed").put(
+                                        if (speed) "bytesPerSecond" else "latencyMs", if (speed) 0 else -1)
+                                }
+                                result.put("kind", kind).put("nodeId", nodeId)
+                                results[index] = result
+                                onResult(nodeId, result)
+                            }
+                        }
+                    }.awaitAll()
+                }
+            } finally {
+                client.connectionPool.evictAll()
+            }
+        }
+        results.filterNotNull()
+    }
 
     suspend fun runBatch(
         context: Context,

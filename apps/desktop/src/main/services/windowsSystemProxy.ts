@@ -1,5 +1,8 @@
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { readFile, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import type { SystemProxyMode } from '@prismflow/core';
 import { isMissing, writeAtomic } from './stateStore';
 import { winInetInterop } from './winInet';
@@ -8,7 +11,7 @@ import { psString, runPowerShell } from './windowsShell';
 type Command = (script: string) => Promise<string>;
 const strings = ['ProxyServer', 'ProxyOverride', 'AutoConfigURL'] as const;
 const names = [...strings, 'ProxyEnable'] as const;
-type ProxyValues = Partial<Record<typeof strings[number], string>> & {
+export type ProxyValues = Partial<Record<typeof strings[number], string>> & {
   ProxyEnable?: number;
   AutoDetect?: boolean | 0 | 1;
   // WinINet can retain different values from the flat registry keys, e.g. a disabled PAC.
@@ -65,52 +68,97 @@ function parseBackup(json: string): ProxyValues {
   return values;
 }
 
-function applyConnection(values: ProxyValues, restore: boolean): string {
+function prepareSettings(values: ProxyValues, restore: boolean) {
+  const flat = { ...values };
+  if (!restore) delete flat.AutoConfigURL;
+  for (const key of strings) {
+    if (flat[key] !== undefined && (typeof flat[key] !== 'string' || flat[key].includes('\0'))) {
+      throw new Error(`Invalid ${key} value`);
+    }
+  }
+  const enabled = flat.ProxyEnable;
+  if (enabled !== undefined && (!Number.isInteger(enabled) || enabled < -0x80000000 || enabled > 0x7fffffff)) {
+    throw new Error('Invalid ProxyEnable value');
+  }
   const { Connection: connection, AutoDetect: auto } = values;
   if (auto !== undefined && typeof auto !== 'boolean' && auto !== 0 && auto !== 1) {
     throw new Error('Invalid AutoDetect value');
   }
   if (connection !== undefined && (!connection || !Number.isInteger(connection.Flags) ||
       connection.Flags < 0 || connection.Flags > 0x7fffffff ||
-      strings.some((key) => connection[key] !== null && typeof connection[key] !== 'string'))) {
+      strings.some((key) => connection[key] !== null &&
+        (typeof connection[key] !== 'string' || connection[key].includes('\0'))))) {
     throw new Error('Invalid WinINet connection settings');
   }
   // PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY. Only a restore may enable PAC or WPAD.
-  const manual = values.ProxyEnable ? 3 : 1;
-  const flatFlags = manual | (values.AutoConfigURL ? 4 : 0) | (auto ? 8 : 0);
+  const manual = enabled ? 3 : 1;
+  const flatFlags = manual | (flat.AutoConfigURL ? 4 : 0) | (auto ? 8 : 0);
+  const flags = restore ? connection?.Flags ?? flatFlags : manual;
   // Legacy flat-only journals never recorded or changed the user's WPAD preference.
-  const legacyFlags = auto === undefined ? `(${flatFlags} -bor ([PrismWinInet]::Read().Flags -band 8))` : flatFlags;
-  const flags = restore ? connection?.Flags ?? legacyFlags : manual;
-  const source = restore && connection ? connection : values;
-  const args = strings.map((key) => {
-    if (!restore && key === 'AutoConfigURL') return psString('');
-    const value = source[key] ?? '';
+  const preserveAutoDetect = restore && !connection && auto === undefined;
+  const source = restore && connection ? connection : flat;
+  const bypass = source.ProxyOverride ?? '';
+  return {
+    flags, preserveAutoDetect, flat, server: source.ProxyServer ?? '', pac: source.AutoConfigURL ?? '',
     // A legacy backup may contain bare IPv6. Leave the flat registry value untouched.
-    if (restore && key === 'ProxyOverride') return psString(value.split(';').map(bracketBypassIPv6).join(';'));
-    return psString(value);
-  });
-  return `[PrismWinInet]::Apply(${flags}, ${args.join(', ')})`;
+    bypass: restore ? bypass.split(';').map(bracketBypassIPv6).join(';') : bypass,
+  };
 }
 
 export function writeProxyScript(values: ProxyValues, restore = false): string {
+  const { flags, preserveAutoDetect, flat, server, bypass, pac } = prepareSettings(values, restore);
+  const winFlags = preserveAutoDetect ? `(${flags} -bor ([PrismWinInet]::Read().Flags -band 8))` : flags;
+  const apply = `[PrismWinInet]::Apply(${winFlags}, ${[server, bypass, pac].map(psString).join(', ')})`;
   const changes: string[] = [];
   for (const name of names) {
-    const value = !restore && name === 'AutoConfigURL' ? undefined : values[name];
+    const value = flat[name];
     const key = quote(name);
     if (value === undefined) {
       changes.push(`$key.DeleteValue(${key}, $false)`);
-    } else if (name === 'ProxyEnable') {
-      if (typeof value !== 'number' || !Number.isSafeInteger(value)) throw new Error('Invalid ProxyEnable value');
+    } else if (typeof value === 'number') {
       changes.push(`$key.SetValue(${key}, ${value}, 'DWord')`);
     } else {
-      if (typeof value !== 'string') throw new Error(`Invalid ${name} value`);
       const encoded = Buffer.from(value).toString('base64');
       changes.push(`$key.SetValue(${key}, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}')), 'String')`);
     }
   }
   // Option 75 may rewrite the flat keys. Restore their exact presence and values afterwards.
-  return [winInetInterop, openKey(true), 'try {', applyConnection(values, restore),
+  return [winInetInterop, openKey(true), 'try {', apply,
     ...changes, '} finally { $key.Dispose() }', notify].join('\n');
+}
+
+export function buildNativeApplyPayload(values: ProxyValues, restore: boolean): string {
+  const { flags, preserveAutoDetect, flat, server, bypass, pac } = prepareSettings(values, restore);
+  const encode = (value: string) => Buffer.from(value, 'utf8').toString('base64');
+  const fields = [`flags=${flags}`];
+  if (preserveAutoDetect) fields.push('preserveAutoDetect=1');
+  fields.push(`connServer=${encode(server)}`, `connBypass=${encode(bypass)}`, `connPac=${encode(pac)}`);
+  for (const name of ['ProxyEnable', ...strings] as const) {
+    const value = flat[name];
+    const command = value === undefined ? 'del' : `set:${typeof value === 'number' ? value : encode(value)}`;
+    fields.push(`flat.${name}=${command}`);
+  }
+  return fields.join('\n');
+}
+
+export function resolveWinInetHelperPath(): string | undefined {
+  const file = 'prismflow-wininet.exe';
+  const resources = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  // Avoid resolving a relative path against the caller's working directory outside Electron.
+  return [
+    ...(resources ? [join(resources, 'bin', file)] : []),
+    join(__dirname, 'bin', file),
+    resolve(__dirname, '../dist/bin', file),
+  ].find(existsSync);
+}
+
+export async function runWinInetHelper(
+  helperPath: string, command: 'read' | 'apply' | 'is-admin' | 'layout', stdin = '',
+): Promise<string> {
+  const task = promisify(execFile)(helperPath, [command], { windowsHide: true, timeout: 15_000 });
+  // Keep private settings off argv. execFile reports errors if the helper exits early.
+  task.child.stdin?.on('error', () => {}).end(stdin);
+  return (await task).stdout;
 }
 
 export class WindowsSystemProxy {
@@ -118,12 +166,36 @@ export class WindowsSystemProxy {
   private readonly journal: string;
   private pending = Promise.resolve();
 
-  constructor(userData: string, private readonly execute: Command = runPowerShell) {
+  private readonly usesCustomExecute: boolean;
+  private readonly execute: Command;
+
+  constructor(userData: string, execute?: Command) {
+    this.usesCustomExecute = execute !== undefined;
+    this.execute = execute ?? runPowerShell;
     this.journal = join(userData, 'system-proxy-recovery.json');
   }
 
+  private helperPath(): string | undefined {
+    return !this.usesCustomExecute && process.platform === 'win32' ? resolveWinInetHelperPath() : undefined;
+  }
+
+  private prepareApply(values: ProxyValues, restore = false): () => Promise<string> {
+    const helper = this.helperPath();
+    if (helper) {
+      const payload = buildNativeApplyPayload(values, restore);
+      return () => runWinInetHelper(helper, 'apply', payload);
+    }
+    const script = writeProxyScript(values, restore);
+    return () => this.execute(script);
+  }
+
+  private async snapshot(): Promise<ProxyValues> {
+    const helper = this.helperPath();
+    return parseBackup(await (helper ? runWinInetHelper(helper, 'read') : this.execute(readProxyScript)));
+  }
+
   // An unexpected exit must be able to restore immediately, even during a long
-  // desktop operation, but never overtake an in-flight PowerShell write.
+  // desktop operation, but never overtake an in-flight proxy write.
   private enqueue(work: () => Promise<void>): Promise<void> {
     const result = this.pending.then(work);
     this.pending = result.catch(() => {});
@@ -141,17 +213,17 @@ export class WindowsSystemProxy {
       throw new Error('Invalid system proxy address');
     }
     const server = host.includes(':') && !host.startsWith('[') ? `[${host}]:${port}` : `${host}:${port}`;
-    const script = writeProxyScript(mode === 'set'
+    const apply = this.prepareApply(mode === 'set'
       ? { ProxyServer: server, ProxyOverride: formatBypass(bypass), ProxyEnable: 1 }
       : { ProxyEnable: 0 });
     if (!this.backup) {
-      const backup = await this.readBackup() ?? parseBackup(await this.execute(readProxyScript));
-      writeProxyScript(backup, true);
+      const backup = await this.readBackup() ?? await this.snapshot();
+      prepareSettings(backup, true);
       await writeAtomic(this.journal, JSON.stringify(backup));
       this.backup = backup;
     }
     try {
-      await this.execute(script);
+      await apply();
     } catch (error) {
       await this.restoreBackup();
       throw error;
@@ -165,21 +237,23 @@ export class WindowsSystemProxy {
   private async restoreBackup(): Promise<void> {
     const backup = this.backup ?? await this.readBackup();
     if (backup === undefined) return;
-    const script = writeProxyScript(backup, true);
+    const apply = this.prepareApply(backup, true);
     try {
-      await this.execute(script);
+      await apply();
     } catch (error) {
       // On disconnect or a crash the listener may already be gone. Retry an
       // active session's restore once inside the same queue slot, before reconnect.
       if (!this.backup) throw error;
-      await this.execute(script);
+      await apply();
     }
     await rm(this.journal, { force: true });
     this.backup = undefined;
   }
 
   async checkAdminPrivileges(): Promise<boolean> {
-    return /^true$/i.test((await this.execute(adminScript)).trim());
+    const helper = this.helperPath();
+    const result = await (helper ? runWinInetHelper(helper, 'is-admin') : this.execute(adminScript));
+    return /^true$/i.test(result.trim());
   }
 
   private async readBackup(): Promise<ProxyValues | undefined> {

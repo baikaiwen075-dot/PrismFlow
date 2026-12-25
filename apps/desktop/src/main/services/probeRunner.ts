@@ -1,17 +1,19 @@
+import { randomUUID } from 'node:crypto';
 import { createConnection, createServer, type Server } from 'node:net';
 import { performance } from 'node:perf_hooks';
 import { finished } from 'node:stream/promises';
 import {
-  buildProbeBatchConfig, isUdpOnlyProtocol,
-  type AppSettings, type NodeTestKind, type NodeTestResult, type ProxyNode,
+  buildProbePoolConfig, isUdpOnlyProtocol,
+  type AppSettings, type NodeTestKind, type NodeTestResult, type ProbePoolConfigResult, type ProxyNode,
   type SingBoxConfigOptions, type TestBatchProgress,
 } from '@prismflow/core';
-import { launchCore, portReady, waitForCore, type RunningCore } from './coreProcess';
+import { ClashApiClient } from './clashApi';
+import { launchCore, portReady, waitForCore, type ClashEndpoint, type RunningCore } from './coreProcess';
 import { createProxyClient } from './proxyHttp';
 
 type Progress = (event: TestBatchProgress) => void;
 type Launch = (configJson: string, ports: number[], signal: AbortSignal) => Promise<RunningCore>;
-const maxBatchPorts = 32;
+const maxPoolNodes = 256;
 
 function duration(ms: number): number {
   if (!Number.isFinite(ms) || ms <= 0) throw new Error('Probe timeout must be positive');
@@ -152,6 +154,10 @@ export class ProbeRunner {
   constructor(
     private readonly launch: Launch,
     private readonly schema: () => Promise<SingBoxConfigOptions['schema']> = async () => '1.11',
+    private readonly selectProxy?: (
+      endpoint: ClashEndpoint, selectorTag: string, nodeTag: string, signal: AbortSignal,
+    ) => Promise<void>,
+    private readonly clashReady?: (endpoint: ClashEndpoint, signal: AbortSignal) => Promise<boolean>,
   ) {}
 
   hasActiveTests(): boolean { return this.active.size > 0; }
@@ -187,54 +193,87 @@ export class ProbeRunner {
   ): Promise<NodeTestResult[]> {
     return this.run(nodes, kind, progress, async (signal, emit) => {
       const schema = nodes.length ? await this.schema() : undefined;
-      for (let index = 0; index < nodes.length && !signal.aborted; index += maxBatchPorts) {
-        const chunk = nodes.slice(index, index + maxBatchPorts);
-        let core: RunningCore | undefined;
-        let ports: number[] = [];
-        let runnable: Array<{ node: ProxyNode; offset: number }> = [];
+      const maxWorkers = Math.min(32, Math.max(1, Math.floor(concurrency) || 1));
+      for (let index = 0; index < nodes.length && !signal.aborted; index += maxPoolNodes) {
+        const chunk = nodes.slice(index, index + maxPoolNodes);
+        // Compile once using placeholders. Skipped peers must not consume worker ports.
+        const built = buildProbePoolConfig({
+          nodes: chunk, schema, clashApiPort: maxWorkers + 1, clashApiSecret: randomUUID(),
+          workerPorts: Array.from({ length: maxWorkers }, (_, w) => w + 1),
+          hysteria2DefaultUpMbps: settings.hysteria2DefaultUpMbps,
+          hysteria2DefaultDownMbps: settings.hysteria2DefaultDownMbps,
+        });
+        const runnable: ProxyNode[] = [];
+        const offsets: number[] = [];
+        // Tags carry the original position. Even repeated IDs in a test request
+        // must not shift the selected outbound after a skipped peer.
+        let skippedIndex = 0;
+        for (const [offset, node] of chunk.entries()) {
+          if (signal.aborted) return;
+          if (built.nodeTags[runnable.length]?.tag === `probe-node-${offset + 1}`) {
+            runnable.push(node);
+            offsets.push(offset);
+          } else {
+            const error = built.skipped?.[skippedIndex++]?.error ?? 'Invalid probe node';
+            emit(index + offset, failed(kind, node.id, error));
+          }
+        }
+        if (!runnable.length || signal.aborted) continue;
+        let pool;
         try {
-          signal.throwIfAborted();
-          const built = buildProbeBatchConfig({
-            nodes: chunk, startPort: 1, schema,
-            hysteria2DefaultUpMbps: settings.hysteria2DefaultUpMbps,
-            hysteria2DefaultDownMbps: settings.hysteria2DefaultDownMbps,
-          });
-          const skippedById = new Map((built.skipped ?? []).map((item) => [item.nodeId, item.error]));
-          chunk.forEach((node, offset) => {
-            const skipError = skippedById.get(node.id);
-            if (skipError !== undefined) {
-              emit(index + offset, failed(kind, node.id, skipError));
-            } else {
-              runnable.push({ node, offset });
-            }
-          });
-          if (!runnable.length) continue;
-          ports = await allocateProbePorts(runnable.length);
-          signal.throwIfAborted();
-          const inbounds = built.config.inbounds as Array<Record<string, unknown>>;
-          inbounds.forEach((inbound, idx) => { inbound.listen_port = ports[idx]; });
-          core = await this.launch(JSON.stringify(built.config), ports, signal);
-          await waitForCore(core, async (readySignal) => {
-            const ready = await Promise.all(ports.map((port) => portReady(port, readySignal)));
-            return ready.every(Boolean);
-          }, signal);
+          pool = await this.startPool(built, signal);
         } catch (error) {
-          await core?.stop();
           if (!signal.aborted) {
-            const targets = runnable.length ? runnable : chunk.map((node, offset) => ({ node, offset }));
-            targets.forEach(({ node, offset }) => emit(index + offset, failed(kind, node.id, error)));
+            runnable.forEach((node, i) => emit(index + offsets[i], failed(kind, node.id, error)));
           }
           continue;
         }
+        const { core, workerPorts, select } = pool;
         try {
-          await this.pool(runnable.map(({ node }) => node), concurrency, signal,
-            (runIdx, result) => emit(index + runnable[runIdx].offset, result), kind,
-            (node, runIdx) => throughProxy(kind, node.id, ports[runIdx], url, timeoutMs, signal));
+          await this.pool(runnable, workerPorts.length, signal,
+            (i, result) => emit(index + offsets[i], result), kind,
+            async (node, i, w) => {
+              await select(built.selectorTags[w], built.nodeTags[i].tag);
+              signal.throwIfAborted();
+              return throughProxy(kind, node.id, workerPorts[w], url, timeoutMs, signal);
+            });
         } finally {
           await core.stop();
         }
       }
     });
+  }
+
+  private async startPool(built: ProbePoolConfigResult, signal: AbortSignal) {
+    const workerCount = built.workerPorts.length;
+    const ports = await allocateProbePorts(workerCount + 1);
+    signal.throwIfAborted();
+    const workerPorts = ports.slice(0, workerCount);
+    const endpoint = { port: ports[workerCount], secret: built.clashApiSecret };
+    const clash = new ClashApiClient(endpoint);
+    const inbounds = built.config.inbounds as Array<{ listen_port: number }>;
+    inbounds.forEach((inbound, w) => { inbound.listen_port = workerPorts[w]; });
+    const experimental = built.config.experimental as { clash_api: { external_controller: string } };
+    experimental.clash_api.external_controller = `127.0.0.1:${endpoint.port}`;
+
+    const core = await this.launch(JSON.stringify(built.config), ports, signal);
+    try {
+      await waitForCore(core, async (readySignal) => {
+        const ready = this.clashReady
+          ? await this.clashReady(endpoint, readySignal)
+          : !!this.selectProxy || await clash.ready(readySignal);
+        if (!ready) return false;
+        return (await Promise.all(workerPorts.map((port) => portReady(port, readySignal)))).every(Boolean);
+      }, signal);
+      signal.throwIfAborted();
+      const select = (selector: string, tag: string) => this.selectProxy
+        ? this.selectProxy(endpoint, selector, tag, signal)
+        : clash.selectProxy(selector, tag, signal);
+      return { core, workerPorts, select };
+    } catch (error) {
+      await core.stop();
+      throw error;
+    }
   }
 
   private run(
@@ -258,15 +297,15 @@ export class ProbeRunner {
   private async pool(
     nodes: ProxyNode[], concurrency: number, signal: AbortSignal,
     emit: (index: number, result: NodeTestResult) => void, kind: NodeTestKind,
-    test: (node: ProxyNode, index: number) => Promise<NodeTestResult>,
+    test: (node: ProxyNode, index: number, worker: number) => Promise<NodeTestResult>,
   ): Promise<void> {
     const limit = Math.min(nodes.length, 64, Math.max(1, Math.floor(concurrency) || 1));
     let next = 0;
-    await Promise.all(Array.from({ length: limit }, async () => {
+    await Promise.all(Array.from({ length: limit }, async (_, worker) => {
       while (!signal.aborted && next < nodes.length) {
         const index = next++;
         const node = nodes[index];
-        const result = await test(node, index).catch((error: unknown) => failed(kind, node.id, error));
+        const result = await test(node, index, worker).catch((error: unknown) => failed(kind, node.id, error));
         if (!signal.aborted) emit(index, result);
       }
     }));

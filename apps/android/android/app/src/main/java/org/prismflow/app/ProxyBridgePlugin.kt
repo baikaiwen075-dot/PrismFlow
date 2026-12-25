@@ -733,7 +733,8 @@ class ProxyBridgePlugin : Plugin() {
         val results = JSONArray()
         val batchId = call.getString("batchId")
         if (!tcping) {
-            val batches = call.getArray("batches")
+            val pools = call.getArray("pools")
+            val batches = pools ?: call.getArray("batches")
             if (batches != null) {
                 var total = 0
                 for (i in 0 until batches.length()) {
@@ -744,10 +745,15 @@ class ProxyBridgePlugin : Plugin() {
                 for (i in 0 until batches.length()) {
                     val batch = batches.getJSONObject(i)
                     val batchResults = withContext(Dispatchers.IO) {
-                        NodeProbes.runBatch(context, batch, checkNotNull(url), timeout, speed, concurrency) { _, result ->
+                        val onResult: suspend (String, JSONObject) -> Unit = { _, result ->
                             val count = progressLock.withLock { ++completed }
                             notifyListeners("testProgress", JSObject().put("batchId", batchId)
                                 .put("kind", kind).put("completed", count).put("total", total).put("result", result))
+                        }
+                        if (pools != null) {
+                            NodeProbes.runPool(context, batch, checkNotNull(url), timeout, speed, concurrency, onResult)
+                        } else {
+                            NodeProbes.runBatch(context, batch, checkNotNull(url), timeout, speed, concurrency, onResult)
                         }
                     }
                     batchResults.forEach { results.put(it) }

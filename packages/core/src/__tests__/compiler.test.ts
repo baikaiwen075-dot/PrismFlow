@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { CHINA_DIRECT_FALLBACK_DOMAINS, extractHotSwitchMeta, GOOGLE_PROXY_DOMAINS, proxyOutboundTag } from '../index.js';
 import { createDefaultScenarioRules, createDefaultSettings, createInitialState, normalizePersistedState } from '../defaults.js';
 import {
-  buildOutboundFromNode, buildProbeBatchConfig, buildSingBoxConfig, SingBoxAdapter,
+  buildOutboundFromNode, buildProbeBatchConfig, buildProbePoolConfig, buildSingBoxConfig, SingBoxAdapter,
 } from '../singbox/compiler.js';
 import { isUsableSecondaryNode } from '../singbox/outbound.js';
 import type { AppSettings, ProxyNode, RoutingRule, ScenarioRule, SingBoxConfigOptions } from '../types.js';
@@ -269,6 +269,93 @@ function windowsHysteriaConfig(tunEnabled: boolean) {
   }));
 }
 
+const poolOptions = {
+  workerPorts: [25000, 25001], clashApiPort: 25002, clashApiSecret: 'mock-pool-secret',
+};
+
+describe.each(['1.11', 'modern'] as const)('buildProbePoolConfig (%s)', (schema) => {
+  const invalid: ProxyNode = { ...proxy, id: 'invalid', encryption: 'unsupported' };
+
+  it('routes each mixed inbound to its own selector sharing all usable outbound tags', () => {
+    const { nodes } = allProtocolOptions();
+    const pool = buildProbePoolConfig({ ...poolOptions, schema, nodes, hysteria2DefaultUpMbps: 50 });
+    expect(pool.skipped).toBeUndefined();
+    expect(pool).toMatchObject({ ...poolOptions, selectorTags: ['probe-sel-0', 'probe-sel-1'] });
+    expect(pool.nodeTags).toEqual(nodes.map(({ id }, index) => ({ nodeId: id, tag: `probe-node-${index + 1}` })));
+    const { config } = pool;
+    expect(config.log).toEqual({ level: 'warn', timestamp: true });
+    expect(config.experimental).toEqual({ clash_api: {
+      external_controller: '127.0.0.1:25002', secret: poolOptions.clashApiSecret,
+    } });
+    expect(config.inbounds).toEqual(pool.workerPorts.map((port, w) => ({
+      type: 'mixed', listen: '127.0.0.1', listen_port: port, tag: `probe-in-${w}`,
+    })));
+    const tags = pool.nodeTags.map(({ tag }) => tag);
+    expect(config.outbounds).toContainEqual(expect.objectContaining({ type: 'hysteria2', up_mbps: 50 }));
+    expect(config.outbounds).toEqual(expect.arrayContaining(pool.selectorTags.map((tag) => ({
+      type: 'selector', tag, outbounds: tags, default: 'probe-node-1',
+    }))));
+    const rules = pool.selectorTags.map((outbound, w) => ({ inbound: `probe-in-${w}`, action: 'route', outbound }));
+    if (schema === 'modern') {
+      expect(config.endpoints).toMatchObject([{ type: 'wireguard', tag: 'probe-node-7' }]);
+      expect(config.outbounds).toHaveLength(10);
+      expect(config.dns).toEqual({ strategy: 'prefer_ipv4', servers: [{ type: 'local', tag: 'dns-local' }] });
+      expect(config.route).toEqual({ default_domain_resolver: 'dns-local', rules: [
+        ...rules, { inbound: ['probe-in-0', 'probe-in-1'], invert: true, action: 'reject' },
+      ] });
+    } else {
+      expect(config.endpoints).toBeUndefined();
+      expect(config.outbounds).toHaveLength(12);
+      expect(config.outbounds).toContainEqual(expect.objectContaining({ type: 'wireguard', tag: 'probe-node-7' }));
+      expect(config.outbounds).toContainEqual({ type: 'block', tag: 'probe-block' });
+      expect(config.route).toEqual({ final: 'probe-block', rules });
+      expect(config.dns).toBeUndefined();
+    }
+  });
+
+  it('keeps original tag numbers, trims surplus workers and uses a WireGuard endpoint for keepalive', () => {
+    const wg = allProtocolOptions().nodes.find((node) => node.protocol === 'wireguard')!;
+    const pool = buildProbePoolConfig({
+      ...poolOptions, schema, logLevel: 'error',
+      nodes: [invalid, { ...wg, persistentKeepaliveInterval: 20 }, { ...proxy, port: 0 }],
+    });
+    expect(pool.skipped).toEqual([
+      { nodeId: invalid.id, error: expect.stringMatching(/VLESS/) },
+      { nodeId: proxy.id, error: expect.any(String) },
+    ]);
+    expect(pool.workerPorts).toEqual([25000]);
+    expect(pool.selectorTags).toEqual(['probe-sel-0']);
+    expect(pool.nodeTags).toEqual([{ nodeId: wg.id, tag: 'probe-node-2' }]);
+    expect(pool.config).toMatchObject({
+      log: { level: 'error' },
+      endpoints: [{ tag: 'probe-node-2', peers: [{ persistent_keepalive_interval: 20 }] }],
+    });
+    expect(pool.config.outbounds).toContainEqual({
+      type: 'selector', tag: 'probe-sel-0', outbounds: ['probe-node-2'], default: 'probe-node-2',
+    });
+  });
+
+  it('emits no empty selectors or dangling routes when every node fails', () => {
+    const pool = buildProbePoolConfig({ ...poolOptions, schema, nodes: [invalid] });
+    expect(pool).toMatchObject({ nodeTags: [], workerPorts: [], selectorTags: [], skipped: [{ nodeId: invalid.id }] });
+    expect(pool.config.inbounds).toEqual([]);
+    expect(pool.config.outbounds).toEqual(schema === 'modern' ? [] : [{ type: 'block', tag: 'probe-block' }]);
+    expect(pool.config.route).toMatchObject({ rules: [] });
+  });
+});
+
+it.each([0, -1, 1.5, 65536, NaN])('rejects invalid port %s even if a worker would be unused', (port) => {
+  const options = { ...poolOptions, nodes: [proxy] };
+  expect(() => buildProbePoolConfig({ ...options, clashApiPort: port })).toThrow(RangeError);
+  expect(() => buildProbePoolConfig({ ...options, workerPorts: [1, port] })).toThrow(RangeError);
+});
+
+it('accepts both port boundaries and requires a non-blank pool secret', () => {
+  const options = { ...poolOptions, nodes: [proxy], workerPorts: [1], clashApiPort: 65535 };
+  expect(buildProbePoolConfig(options).workerPorts).toEqual([1]);
+  expect(() => buildProbePoolConfig({ ...options, clashApiSecret: ' ' })).toThrow(/secret/);
+});
+
 const configuredSingBox = process.env.PRISMFLOW_SING_BOX_PATH;
 const singBox = configuredSingBox ?? (process.env.APPDATA && join(process.env.APPDATA, 'PrismFlow', 'bin', 'sing-box.exe'));
 
@@ -303,6 +390,13 @@ it.skipIf(!configuredSingBox && !hasSingBox114).each([
   ['hot multi-node scenarios with FakeIP', () => {
     const options = multiNodeOptions();
     return buildSingBoxConfig({ ...options, hotSwitch: true, settings: { ...options.settings, fakeIpEnabled: true } });
+  }],
+  ['selector pool with all nine protocols', () => {
+    const { nodes, schema } = allProtocolOptions();
+    const pool = buildProbePoolConfig({ ...poolOptions, nodes, schema });
+    expect(pool.skipped).toBeUndefined();
+    expect(pool.nodeTags).toHaveLength(9);
+    return pool.config;
   }],
   ['all nine probe protocols', () => {
     const { nodes, schema, settings } = allProtocolOptions();

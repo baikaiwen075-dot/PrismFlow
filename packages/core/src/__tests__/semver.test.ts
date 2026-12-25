@@ -146,6 +146,26 @@ describe('selectAppUpdateAsset and parseSha256Sums', () => {
     expect(selectAppUpdateAsset([assets[3]], { platform: 'android' })).toBeUndefined();
   });
 
+  const apk = (name: string) => ({ name, size: 42, downloadUrl: `https://example.com/${name}` });
+
+  it('matches Android ABI suffixes case-insensitively and rejects unsigned and debug builds', () => {
+    const invalid = [apk('app-DEBUG-arm64-v8a.apk'), apk('app-Unsigned-arm64-v8a.apk'), apk('app.apk.zip')];
+    const arm64 = apk('PrismFlow-android-arm64-v8a.APK');
+    const arm32 = apk('PrismFlow-android-armeabi-v7a.apk');
+    const releases = [...invalid, ...assets, arm32, arm64];
+    expect(selectAppUpdateAsset(releases, { platform: 'android', arch: 'ARM64-V8A' })).toBe(arm64);
+    expect(selectAppUpdateAsset(releases, { platform: 'android', arch: 'armeabi-v7a' })).toBe(arm32);
+    expect(selectAppUpdateAsset(invalid, { platform: 'android', arch: 'arm64-v8a' })).toBeUndefined();
+  });
+
+  it('prefers the canonical universal APK, then a generic APK, then the first signed split', () => {
+    const splits = ['x86_64', 'x86', 'armeabi-v7a', 'arm64-v8a'].map((abi) => apk(`app-${abi}.apk`));
+    const generic = apk('app-universal.apk');
+    expect(selectAppUpdateAsset([...splits, generic, ...assets], { platform: 'android' })).toBe(assets[2]);
+    expect(selectAppUpdateAsset([...splits, generic], { platform: 'android', arch: 'unknown' })).toBe(generic);
+    expect(selectAppUpdateAsset(splits, { platform: 'android' })).toBe(splits[0]);
+  });
+
   it('parses standard GNU sha256sum files with ./ and * prefixes', () => {
     const hash = 'A'.repeat(64);
     const map = parseSha256Sums(`${hash}  ./PrismFlow-0.1.5-x64.exe\n${'b'.repeat(64)} *PrismFlow-android.apk\ninvalid line\n`);

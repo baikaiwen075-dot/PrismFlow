@@ -1,4 +1,5 @@
-import jsQR from 'jsqr'
+let jsQrPromise: Promise<typeof import('jsqr')['default']> | undefined
+const loadJsQr = () => (jsQrPromise ??= import('jsqr').then((m) => m.default))
 
 export type ScreenScanResult =
   | { status: 'decoded'; data: string }
@@ -35,6 +36,8 @@ async function decode(source: QrSource, width: number, height: number, signal: A
   const ctx = canvas.getContext('2d', { willReadFrequently: true })
   if (!ctx || width < 16 || height < 16) return null
 
+  const jsQR = await loadJsQr()
+  if (signal.aborted) throw new Error('qr_timeout')
   const scan = (x: number, y: number, w: number, h: number) => {
     const scale = Math.min(1, maxSide / Math.max(w, h))
     canvas.width = Math.max(1, Math.round(w * scale))

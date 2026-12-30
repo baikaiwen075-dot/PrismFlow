@@ -8,6 +8,7 @@ import { createDefaultScenarioRules, createDefaultSettings, createInitialState, 
 import {
   buildOutboundFromNode, buildProbeBatchConfig, buildProbePoolConfig, buildSingBoxConfig, SingBoxAdapter,
 } from '../singbox/compiler.js';
+import { buildProbeDirectDnsServer } from '../singbox/dns.js';
 import { isUsableSecondaryNode } from '../singbox/outbound.js';
 import type { AppSettings, ProxyNode, RoutingRule, ScenarioRule, SingBoxConfigOptions } from '../types.js';
 
@@ -272,6 +273,88 @@ function windowsHysteriaConfig(tunEnabled: boolean) {
 const poolOptions = {
   workerPorts: [25000, 25001], clashApiPort: 25002, clashApiSecret: 'mock-pool-secret',
 };
+
+describe('buildProbeDirectDnsServer', () => {
+  it.each([
+    undefined, ' ', 'local', 'not a URL', 'udp://223.5.5.5', 'tcp://223.5.5.5', 'https://223.5.5.5:53',
+    'tls://256.0.0.1', 'quic://1.2.3.x', 'h3://[invalid]', 'https://127.1', 'https://0177.0.0.1',
+    'https://0x7f.0.0.1', 'https://%31%32%37.0.0.1',
+  ])('rejects unsafe or non-canonical literals in %s for both schemas', (address) => {
+    expect(buildProbeDirectDnsServer(address, true)).toBeUndefined();
+    expect(buildProbeDirectDnsServer(address, false)).toBeUndefined();
+  });
+
+  it.each(['https', 'h3', 'tls', 'quic'])('supports bracketed IPv6 and a custom legacy detour for %s', (type) => {
+    const address = `${type}://[2001:db8::1]:8443`;
+    expect(buildProbeDirectDnsServer(address, true)).toEqual({
+      type, tag: 'dns-direct', server: '2001:db8::1', server_port: 8443,
+    });
+    expect(buildProbeDirectDnsServer(address, false, 'alternate')).toEqual({
+      address, tag: 'dns-direct', detour: 'alternate',
+    });
+  });
+});
+
+describe.each(['pool', 'batch'] as const)('probe %s interface binding', (kind) => {
+  const nodes = [{ ...hysteria2, id: 'hy2' }, { ...tuic, id: 'tuic' }];
+  const doh = 'https://223.5.5.5/dns-query';
+  describe.each(['1.11', 'modern'] as const)('%s', (schema) => {
+    function build(defaultInterface?: string, dnsDirect?: string, ipv6Enabled?: boolean) {
+      const options = { nodes, schema, defaultInterface, dnsDirect, ipv6Enabled };
+      return kind === 'pool'
+        ? buildProbePoolConfig({ ...options, ...poolOptions }).config
+        : buildProbeBatchConfig({ ...options, startPort: 25000 }).config;
+    }
+
+    it('ignores DNS overrides without an interface and preserves the original resolver', () => {
+      const baseline = build();
+      expect(build(undefined, doh, false)).toStrictEqual(baseline);
+      expect(build('  ', doh, false)).toStrictEqual(baseline);
+      expect(baseline.route).not.toHaveProperty('default_interface');
+      if (schema === 'modern') {
+        expect(baseline.dns).toEqual({ strategy: 'prefer_ipv4', servers: [{ type: 'local', tag: 'dns-local' }] });
+        expect(baseline.route).toHaveProperty('default_domain_resolver', 'dns-local');
+      } else {
+        expect(baseline).not.toHaveProperty('dns');
+        expect(baseline.route).not.toHaveProperty('default_domain_resolver');
+      }
+    });
+
+    it.each(['local', '223.5.5.5', 'https://dns.example.com/dns-query'])(
+      'binds the interface but keeps the original DNS behavior for %s', (address) => {
+        const baseline = build();
+        expect(build(' Ethernet 2 ', address, false)).toStrictEqual({
+          ...baseline, route: { ...(baseline.route as object), default_interface: 'Ethernet 2' },
+        });
+      },
+    );
+
+    it.each([false, true])('binds DoH and both QUIC nodes with ipv6Enabled=%s', (ipv6Enabled) => {
+      const config = build(' Ethernet 2 ', ` ${doh} `, ipv6Enabled);
+      const strategy = ipv6Enabled ? 'prefer_ipv4' : 'ipv4_only';
+      expect(config.route).toHaveProperty('default_interface', 'Ethernet 2');
+      expect(config.route).not.toHaveProperty('auto_detect_interface');
+      expect(config.inbounds).toHaveLength(2);
+      expect(config.outbounds).toContainEqual(expect.objectContaining({ type: 'hysteria2', tag: 'probe-node-1' }));
+      expect(config.outbounds).toContainEqual(expect.objectContaining({ type: 'tuic', tag: 'probe-node-2' }));
+      const direct = { type: 'direct', tag: 'probe-direct' };
+      if (schema === 'modern') {
+        expect(config.dns).toEqual({
+          strategy, servers: [{ type: 'https', tag: 'dns-direct', server: '223.5.5.5', path: '/dns-query' }],
+        });
+        expect(config.route).toHaveProperty('default_domain_resolver', { server: 'dns-direct', strategy });
+        expect(config.outbounds).not.toContainEqual(direct);
+      } else {
+        expect(config.dns).toEqual({
+          strategy, servers: [{ address: doh, tag: 'dns-direct', detour: 'probe-direct' }], final: 'dns-direct',
+        });
+        expect(config.route).not.toHaveProperty('default_domain_resolver');
+        expect(config.route).toHaveProperty('final', 'probe-block');
+        expect(config.outbounds).toContainEqual(direct);
+      }
+    });
+  });
+});
 
 describe.each(['1.11', 'modern'] as const)('buildProbePoolConfig (%s)', (schema) => {
   const invalid: ProxyNode = { ...proxy, id: 'invalid', encryption: 'unsupported' };
@@ -663,6 +746,32 @@ describe.each(['1.11', 'modern'] as const)('hot switching (%s)', (schema) => {
   const activeTag = proxyOutboundTag(proxy.id);
   const blocked = modern ? { action: 'reject' } : { action: 'route', outbound: 'block' };
   const hijack = modern ? { action: 'hijack-dns' } : { action: 'route', outbound: 'dns-out' };
+
+  it('puts exact Windows TUN paths before sniff and QUIC blocks without changing hot switches', () => {
+    const paths = ['C:\\Test\\sing-box.exe', 'C:\\Test 2\\sing-box.exe'];
+    const secondary = { ...tuic, id: 'secondary' };
+    const options = configOptions({ tunEnabled: true, blockQuic: true }, {
+      ...hot, platform: 'windows', nodes: [proxy, secondary],
+    });
+    const config = buildSingBoxConfig({ ...options, bypassProcessPaths: [` ${paths[0]} `, '', ...paths] });
+    const { rules } = config.route as { rules: object[] };
+    expect(rules.slice(0, 2)).toEqual([
+      { process_path: paths, action: 'route', outbound: 'direct' }, { action: 'sniff' },
+    ]);
+    expect(rules.slice(2)).toContainEqual({ protocol: 'quic', ...blocked });
+    expect(buildSingBoxConfig(options).route).toHaveProperty('rules', rules.slice(1));
+    expect(extractHotSwitchMeta(JSON.stringify(config))).toEqual({
+      selectorTags: new Set([activeTag, proxyOutboundTag(secondary.id)]),
+      modes: new Set(['rule', 'global', 'direct']),
+    });
+  });
+
+  it.each([
+    ['windows', false, 'C:\\Test\\sing-box.exe'], ['android', true, '/test/sing-box'], ['windows', true, '  '],
+  ] as const)('ignores inapplicable bypass paths on %s with TUN=%s', (platform, tunEnabled, path) => {
+    const options = configOptions({ tunEnabled }, { ...hot, platform });
+    expect(buildSingBoxConfig({ ...options, bypassProcessPaths: [path] })).toStrictEqual(buildSingBoxConfig(options));
+  });
 
   it.each([
     [true, true], [false, true], [true, false], [false, false],

@@ -4,7 +4,7 @@ import type {
 } from '../types.js';
 import { CHINA_DIRECT_FALLBACK_DOMAINS, GOOGLE_PROXY_DOMAINS } from '../defaults.js';
 import { applyRuleSetMirror, geoRuleSetKey, isValidRuleSetUrl, resolveRuleSetSourceUrl } from '../utils/semver.js';
-import { buildDnsConfig, directDnsResolver, LAN_DOMAINS } from './dns.js';
+import { buildDnsConfig, buildProbeDirectDnsServer, directDnsResolver, LAN_DOMAINS } from './dns.js';
 import { buildOutboundFromNode, buildWireGuardEndpoint, isUsableSecondaryNode } from './outbound.js';
 
 export { buildOutboundFromNode } from './outbound.js';
@@ -219,12 +219,16 @@ export function extractHotSwitchMeta(configJson: string): { selectorTags: Set<st
 }
 
 function buildRouting(
-  { settings, rules, scenarios = [], platform, schema, hotSwitch }: SingBoxConfigOptions,
+  { settings, rules, scenarios = [], platform, schema, hotSwitch, bypassProcessPaths }: SingBoxConfigOptions,
   targets: ReturnType<typeof createRouteTargets>,
 ) {
   const modern = schema === 'modern';
   const hijackDns = modern ? { action: 'hijack-dns' } : routeTo('dns-out');
   const routeRules: Array<Record<string, unknown>> = [{ action: 'sniff' }];
+  if (platform === 'windows' && settings.tunEnabled && bypassProcessPaths?.length) {
+    const paths = [...new Set(bypassProcessPaths.map((path) => path.trim()).filter(Boolean))];
+    if (paths.length) routeRules.unshift({ process_path: paths, ...routeTo('direct') });
+  }
   if (settings.tunEnabled) routeRules.push({ protocol: 'dns', ...hijackDns });
   routeRules.push({ port: 53, ...hijackDns });
   const switchModes = hotSwitch === true && settings.routingMode !== 'direct';
@@ -394,9 +398,37 @@ export function buildSingBoxConfig(options: SingBoxConfigOptions): Record<string
   };
 }
 
-export function buildProbeBatchConfig({
-  nodes, startPort, logLevel = 'warn', schema, hysteria2DefaultUpMbps, hysteria2DefaultDownMbps,
-}: ProbeBatchConfigOptions): ProbeBatchConfigResult {
+function finishProbeRouting(
+  options: ProbeBatchConfigOptions | ProbePoolConfigOptions,
+  inboundTags: string[], rules: Array<Record<string, unknown>>, outbounds: Array<Record<string, unknown>>,
+) {
+  const modern = options.schema === 'modern';
+  const defaultInterface = options.defaultInterface?.trim() || undefined;
+  const route: Record<string, unknown> = { rules };
+  if (modern) {
+    if (inboundTags.length) rules.push({ inbound: inboundTags, invert: true, action: 'reject' });
+    route.default_domain_resolver = 'dns-local';
+  } else {
+    outbounds.push({ type: 'block', tag: 'probe-block' });
+    route.final = 'probe-block';
+  }
+
+  if (defaultInterface) {
+    route.default_interface = defaultInterface;
+    const probeDirectDns = buildProbeDirectDnsServer(options.dnsDirect, modern, 'probe-direct');
+    if (probeDirectDns) {
+      const resolver = directDnsResolver(options.ipv6Enabled === true);
+      if (modern) route.default_domain_resolver = resolver;
+      else outbounds.push({ type: 'direct', tag: 'probe-direct' });
+      const dns = { strategy: resolver.strategy, servers: [probeDirectDns], ...(!modern ? { final: 'dns-direct' } : {}) };
+      return { dns, route };
+    }
+  }
+  return modern ? { dns: { strategy: 'prefer_ipv4', servers: [{ type: 'local', tag: 'dns-local' }] }, route } : { route };
+}
+
+export function buildProbeBatchConfig(options: ProbeBatchConfigOptions): ProbeBatchConfigResult {
+  const { nodes, startPort, logLevel = 'warn', schema, hysteria2DefaultUpMbps, hysteria2DefaultDownMbps } = options;
   if (!isPort(startPort) || (nodes.length > 0 && !isPort(startPort + nodes.length - 1))) {
     throw new RangeError('Probe ports must be within 1–65535');
   }
@@ -427,19 +459,14 @@ export function buildProbeBatchConfig({
     rules.push({ inbound, ...routeTo(tag) });
     portMap.push({ nodeId: node.id, port, tag });
   });
-  if (modern) {
-    if (inboundTags.length) rules.push({ inbound: inboundTags, invert: true, action: 'reject' });
-  } else {
-    outbounds.push({ type: 'block', tag: 'probe-block' });
-  }
+  const routing = finishProbeRouting(options, inboundTags, rules, outbounds);
   return {
     config: {
       log: { level: logLevel, timestamp: true },
       inbounds,
       outbounds,
       ...(endpoints.length ? { endpoints } : {}),
-      ...(modern ? { dns: { strategy: 'prefer_ipv4', servers: [{ type: 'local', tag: 'dns-local' }] } } : {}),
-      route: { rules, ...(modern ? { default_domain_resolver: 'dns-local' } : { final: 'probe-block' }) },
+      ...routing,
     },
     portMap,
     ...(skipped.length ? { skipped } : {}),
@@ -486,11 +513,7 @@ export function buildProbePoolConfig(options: ProbePoolConfigOptions): ProbePool
     outbounds.push({ type: 'selector', tag, outbounds: allNodeTags, default: allNodeTags[0] });
     rules.push({ inbound: inboundTags[w], ...routeTo(tag) });
   });
-  if (modern) {
-    if (inboundTags.length) rules.push({ inbound: inboundTags, invert: true, action: 'reject' });
-  } else {
-    outbounds.push({ type: 'block', tag: 'probe-block' });
-  }
+  const routing = finishProbeRouting(options, inboundTags, rules, outbounds);
 
   return {
     config: {
@@ -498,8 +521,7 @@ export function buildProbePoolConfig(options: ProbePoolConfigOptions): ProbePool
       inbounds,
       outbounds,
       ...(endpoints.length ? { endpoints } : {}),
-      ...(modern ? { dns: { strategy: 'prefer_ipv4', servers: [{ type: 'local', tag: 'dns-local' }] } } : {}),
-      route: { rules, ...(modern ? { default_domain_resolver: 'dns-local' } : { final: 'probe-block' }) },
+      ...routing,
       experimental: { clash_api: { external_controller: `${LOOPBACK}:${clashApiPort}`, secret: clashApiSecret } },
     },
     nodeTags, selectorTags, workerPorts, clashApiPort, clashApiSecret,

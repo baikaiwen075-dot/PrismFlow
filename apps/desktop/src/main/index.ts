@@ -1,7 +1,7 @@
 import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, nativeTheme, net, powerMonitor, screen, shell } from 'electron';
 import { randomUUID } from 'node:crypto';
-import { mkdir, rm, stat } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { mkdir, realpath, rm, stat } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -13,7 +13,7 @@ import { batchChannel, channel } from '../ipc';
 import { downloadAndInstallAppUpdate } from './services/appUpdater';
 import { ClashApiClient } from './services/clashApi';
 import { checkCoreUpdate, downloadCore } from './services/coreDownloader';
-import { configForRestart, CoreProcessManager, probeSchema, type LogListener } from './services/coreProcess';
+import { configForRestart, CoreProcessManager, probeSchema, withTunProcessBypass, type LogListener } from './services/coreProcess';
 import {
   acquireInstanceLock, buildRelaunchAsAdminCommand, hasElevatedTakeoverFlag, shouldYieldToElevatedInstance,
 } from './services/elevation';
@@ -27,6 +27,7 @@ import { fetchSubscription } from './services/subscriptionFetcher';
 import { resolveIconPath, resolveTrayColorState, setWindowStatusIcon, TrayManager } from './services/trayManager';
 import { checkAppUpdate } from './services/updateChecker';
 import { downloadWebDav, testWebDav, uploadWebDav } from './services/webdavSync';
+import { resolveWindowsDefaultInterface } from './services/windowsNetwork';
 import { runPowerShell } from './services/windowsShell';
 import { WindowsSystemProxy } from './services/windowsSystemProxy';
 
@@ -167,7 +168,14 @@ async function runDesktop(
       }
     },
   }) : undefined;
-  const probes = createProbeRunner(executable, runtime, async () => probeSchema(await core.getCoreVersion()));
+  const probes = createProbeRunner(
+    executable, runtime, async () => probeSchema(await core.getCoreVersion()),
+    windows
+      ? async () => (core.getCoreStatus().running && activeCore?.settings.tunEnabled
+          ? resolveWindowsDefaultInterface()
+          : undefined)
+      : undefined,
+  );
   const fetchNetwork = createDesktopFetch({
     getLocalProxyPort: () => core.getCoreStatus().running ? activeCore?.settings.mixedPort : undefined,
     useElectronNet: typeof net.fetch === 'function' ? electronFetch : undefined,
@@ -256,6 +264,12 @@ async function runDesktop(
     finally { starting = undefined; }
   }
 
+  async function coreBypassPaths(settings: AppSettings): Promise<string[]> {
+    if (!windows || !settings.tunEnabled) return [];
+    const resolved = await realpath(executable).catch(() => resolve(executable));
+    return [resolved];
+  }
+
   async function startCore(
     nodeId: string, config: string, settings: AppSettings, restart: boolean, trustedConfig = false,
   ): Promise<void> {
@@ -273,10 +287,12 @@ async function runDesktop(
           effectiveConfig = JSON.stringify(buildSingBoxConfig({
             node, settings, rules: saved.rules, nodes: saved.nodes, groups: saved.groups, scenarios: saved.scenarios,
             platform, schema: liveSchema, hotSwitch: true, clashApiSecret: randomUUID(),
+            bypassProcessPaths: await coreBypassPaths(settings),
           }));
         }
       }
     }
+    effectiveConfig = withTunProcessBypass(effectiveConfig, await coreBypassPaths(settings));
     if ((restart || core.getCoreStatus().running) && liveVersion) {
       await core.checkConfig(effectiveConfig, shutdown.signal);
     }
@@ -381,6 +397,7 @@ async function runDesktop(
     const config = buildSingBoxConfig({
       node, settings, rules: saved.rules, nodes: saved.nodes, groups: saved.groups, scenarios: saved.scenarios,
       platform, schema, hotSwitch: true, clashApiSecret: randomUUID(),
+      bypassProcessPaths: await coreBypassPaths(settings),
     });
     await start(node.id, JSON.stringify(config), settings, core.getCoreStatus().running, true);
   }

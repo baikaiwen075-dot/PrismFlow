@@ -60,6 +60,38 @@ function dnsServer(
   };
 }
 
+/** Avoid bootstrapping probe DNS through the system resolver or TUN's port 53 interception. */
+export function buildProbeDirectDnsServer(
+  dnsDirect: string | undefined,
+  modern: boolean,
+  directTag = 'probe-direct',
+): Record<string, unknown> | undefined {
+  const trimmed = dnsDirect?.trim();
+  if (!trimmed || trimmed === 'local') return undefined;
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (!['https:', 'tls:', 'quic:', 'h3:'].includes(url.protocol) || url.port === '53') return undefined;
+
+  // URL normalizes abbreviated, octal and hexadecimal IPv4 hosts for HTTPS.
+  // Validate the original spelling too, since legacy cores receive it verbatim.
+  const host = /^[^:]+:\/\/(\[[\da-f:.]+\]|[\d.]+)(?::\d+)?(?:[/?#]|$)/i.exec(trimmed)?.[1];
+  if (!host) return undefined;
+  if (!(url.hostname.startsWith('[') && url.hostname.endsWith(']'))) {
+    const parts = host.split('.');
+    if (host !== url.hostname || parts.length !== 4 ||
+        !parts.every((part) => /^\d+$/.test(part) && Number(part) <= 255 && String(Number(part)) === part)) {
+      return undefined;
+    }
+  }
+  return modern
+    ? dnsServer(trimmed, 'dns-direct', 'dns-local', true, false)
+    : { address: trimmed, tag: 'dns-direct', detour: directTag };
+}
+
 export function buildDnsConfig(
   { node, settings, schema, hotSwitch }: SingBoxConfigOptions,
   chinaDnsTags: string[],

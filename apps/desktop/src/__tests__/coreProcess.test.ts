@@ -3,7 +3,10 @@ import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createDefaultSettings, proxyOutboundTag } from '@prismflow/core';
 import { describe, expect, it, vi } from 'vitest';
-import { CoreProcessManager, configForRestart, extractClashEndpoint, launchCore, parseCoreLog, probeSchema, withRuntimeCache } from '../main/services/coreProcess';
+import {
+  CoreProcessManager, configForRestart, extractClashEndpoint, launchCore, parseCoreLog, probeSchema,
+  withRuntimeCache, withTunProcessBypass,
+} from '../main/services/coreProcess';
 import { temporaryDirectory } from './fixtures';
 
 function fakeChild() {
@@ -20,6 +23,51 @@ function lifecycle() {
   const manager = new CoreProcessManager('mock.exe', 'mock', vi.fn(), onExit, { launchCore: launch, portReady, versionOutput });
   return { manager, onExit, launch, portReady, versionOutput, settings: createDefaultSettings() };
 }
+
+describe('withTunProcessBypass', () => {
+  const core = 'C:\\Fixture\\sing-box.exe';
+  const alternate = 'C:\\Other\\sing-box.exe';
+  const direct = (...paths: string[]) => ({ process_path: paths, action: 'route', outbound: 'direct' });
+  const sniff = { action: 'sniff' };
+  const config = (rules: unknown, type = 'tun') => JSON.stringify({
+    inbounds: [{ type: 'mixed' }, { type }], route: { rules, final: 'proxy' },
+  }, null, 2);
+
+  it('prepends trimmed, unique paths before sniff and preserves the rest of the config', () => {
+    const input = config([sniff]);
+    const output = withTunProcessBypass(input, ['  ' + core, '', core, core.toUpperCase(), alternate]);
+    expect(JSON.parse(output)).toEqual(JSON.parse(config([direct(core, alternate), sniff])));
+    expect(withTunProcessBypass(output, [core, alternate])).toBe(output);
+  });
+
+  it('counts all leading direct rules case-insensitively and only adds missing paths', () => {
+    const rules = [direct(core.toUpperCase()), direct(alternate), sniff];
+    const input = config(rules);
+    expect(withTunProcessBypass(input, [core, alternate])).toBe(input);
+    const missing = 'C:\\Third\\sing-box.exe';
+    expect(JSON.parse(withTunProcessBypass(input, [core, missing, alternate])).route.rules)
+      .toEqual([direct(missing), ...rules]);
+  });
+
+  it('does not count restricted rules or matches following sniff or another routing action', () => {
+    for (const rules of [
+      [{ ...direct(core), network: 'tcp' }, sniff],
+      [sniff, direct(core)],
+      [{ ...direct(core), outbound: 'proxy' }, direct(core)],
+    ]) {
+      expect(JSON.parse(withTunProcessBypass(config(rules), [core])).route.rules).toEqual([direct(core), ...rules]);
+    }
+  });
+
+  it('leaves non-TUN configs, missing rule arrays and empty path lists byte-for-byte unchanged', () => {
+    for (const input of [config([sniff], 'socks'), config(undefined), config({}), '{}', 'null']) {
+      expect(withTunProcessBypass(input, [core])).toBe(input);
+    }
+    const input = config([]);
+    expect(withTunProcessBypass(input, ['', '  '])).toBe(input);
+    expect(withTunProcessBypass(input, [])).toBe(input);
+  });
+});
 
 describe('core process', () => {
   it('extracts authenticated loopback endpoints and rejects non-loopback controllers', () => {

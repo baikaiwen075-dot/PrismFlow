@@ -3,8 +3,12 @@ using Microsoft.Win32;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
 using System.Security.Principal;
 using System.Text;
+using System.Text.RegularExpressions;
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
@@ -114,6 +118,111 @@ public static class PrismWinInet {
   }
 }
 
+internal static class WindowsNetwork {
+  const int ERROR_INSUFFICIENT_BUFFER = 122;
+  const RegexOptions IgnoreCase = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+
+  [StructLayout(LayoutKind.Sequential)]
+  struct MIB_IPFORWARDROW {
+    public uint dwForwardDest, dwForwardMask, dwForwardPolicy, dwForwardNextHop,
+      dwForwardIfIndex, dwForwardType, dwForwardProto, dwForwardAge, dwForwardNextHopAS,
+      dwForwardMetric1, dwForwardMetric2, dwForwardMetric3, dwForwardMetric4, dwForwardMetric5;
+  }
+
+  [DllImport("iphlpapi.dll", ExactSpelling=true)]
+  static extern int GetIpForwardTable(IntPtr pIpForwardTable, ref int pdwSize, bool bOrder);
+
+  static IEnumerable<MIB_IPFORWARDROW> IPv4Routes() {
+    int size = 0;
+    int error = GetIpForwardTable(IntPtr.Zero, ref size, false);
+    // The table can grow between the size query and the read.
+    for (int attempt = 0; error == ERROR_INSUFFICIENT_BUFFER && attempt < 3; ++attempt) {
+      int capacity = size;
+      if (capacity < sizeof(uint)) yield break;
+      IntPtr buffer = Marshal.AllocHGlobal(capacity);
+      try {
+        error = GetIpForwardTable(buffer, ref size, false);
+        if (error == ERROR_INSUFFICIENT_BUFFER) continue;
+        if (error != 0) yield break;
+        int count = Marshal.ReadInt32(buffer);
+        int rowSize = Marshal.SizeOf(typeof(MIB_IPFORWARDROW));
+        if (count > (capacity - sizeof(uint)) / rowSize) yield break;
+        for (int i = 0; i < count; ++i) {
+          IntPtr row = IntPtr.Add(buffer, sizeof(uint) + i * rowSize);
+          yield return (MIB_IPFORWARDROW)Marshal.PtrToStructure(row, typeof(MIB_IPFORWARDROW));
+        }
+      } finally { Marshal.FreeHGlobal(buffer); }
+    }
+  }
+
+  static int TypeRank(NetworkInterfaceType type) {
+    switch (type) {
+      case NetworkInterfaceType.Ethernet:
+      case NetworkInterfaceType.GigabitEthernet:
+      case NetworkInterfaceType.FastEthernetT:
+      case NetworkInterfaceType.FastEthernetFx: return 0;
+      case NetworkInterfaceType.Wireless80211: return 1;
+      default: return 2;
+    }
+  }
+
+  static bool IsTunAddress(UnicastIPAddressInformation unicast) {
+    string ip = unicast.Address.ToString();
+    return ip.StartsWith("172.19.0.", StringComparison.OrdinalIgnoreCase)
+      || ip.StartsWith("fdfe:dcba:9876:", StringComparison.OrdinalIgnoreCase);
+  }
+
+  sealed class Candidate {
+    public string Name;
+    public uint? IPv4Index;
+    public bool IsVirtual, HasGateway;
+    public int Rank;
+  }
+
+  static Candidate GetCandidate(NetworkInterface adapter) {
+    var type = adapter.NetworkInterfaceType;
+    if (adapter.OperationalStatus != OperationalStatus.Up || type == NetworkInterfaceType.Loopback
+        || type == NetworkInterfaceType.Tunnel || type == NetworkInterfaceType.Ppp
+        || Regex.IsMatch(adapter.Name, @"^(tun|wintun|sing-box|utun|tap|ppp)", IgnoreCase)
+        || Regex.IsMatch(adapter.Description,
+          @"\b(wintun|sing-box|wireguard|openvpn|tap-windows|tailscale|zerotier|clash|mihomo|nekobox|v2ray)\b",
+          IgnoreCase)) return null;
+
+    IPInterfaceProperties properties;
+    try { properties = adapter.GetIPProperties(); }
+    catch (NetworkInformationException) { return null; }
+    if (properties.UnicastAddresses.Any(IsTunAddress)) return null;
+
+    const string virtualPattern = @"\b(vmware|vmnet\d*|virtualbox|vboxnet\d*|vethernet|wsl|hyper-v|docker|npcap)\b";
+    var candidate = new Candidate {
+      Name = adapter.Name, Rank = TypeRank(type),
+      IsVirtual = Regex.IsMatch(adapter.Name, virtualPattern, IgnoreCase)
+        || Regex.IsMatch(adapter.Description, virtualPattern, IgnoreCase),
+      HasGateway = properties.GatewayAddresses.Any(g =>
+        !g.Address.Equals(IPAddress.Any) && !g.Address.Equals(IPAddress.IPv6Any))
+    };
+    try {
+      var ipv4 = properties.GetIPv4Properties();
+      if (ipv4 != null) candidate.IPv4Index = (uint)ipv4.Index;
+    } catch (NetworkInformationException) {
+      // An IPv6-only adapter can still be selected by its gateway.
+    }
+    return candidate;
+  }
+
+  internal static string DefaultInterface() {
+    var candidates = NetworkInterface.GetAllNetworkInterfaces().Select(GetCandidate)
+      .Where(c => c != null).ToList();
+    var primary = from route in IPv4Routes()
+                  where route.dwForwardDest == 0 && route.dwForwardMask == 0 && route.dwForwardType != 2
+                  join c in candidates on (uint?)route.dwForwardIfIndex equals c.IPv4Index
+                  orderby c.IsVirtual, route.dwForwardMetric1, c.Rank
+                  select c.Name;
+    return primary.FirstOrDefault() ?? candidates.Where(c => c.HasGateway)
+      .OrderBy(c => c.IsVirtual).ThenBy(c => c.Rank).Select(c => c.Name).FirstOrDefault();
+  }
+}
+
 internal static class Program {
   const string Settings = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
   static readonly string[] FlatKeys = { "ProxyEnable", "ProxyServer", "ProxyOverride", "AutoConfigURL" };
@@ -124,6 +233,10 @@ internal static class Program {
     try {
       if (args.Length != 1) throw new FormatException("Expected one command");
       switch (args[0]) {
+        case "default-interface":
+          string name = WindowsNetwork.DefaultInterface();
+          if (!string.IsNullOrWhiteSpace(name)) Console.WriteLine(name);
+          break;
         case "is-admin":
           using (WindowsIdentity identity = WindowsIdentity.GetCurrent()) {
             var principal = new WindowsPrincipal(identity);

@@ -186,10 +186,12 @@ describe('ProbeRunner', () => {
 
   it('limits a pool to 256 nodes and 32 workers, trimming workers for the final chunk', async () => {
     const start = vi.fn(async (_config: string, _ports: number[]) => { throw new Error('fixture launch'); });
-    const runner = new ProbeRunner(start);
+    const resolveInterface = vi.fn<() => Promise<string>>().mockResolvedValueOnce('Ethernet').mockResolvedValueOnce('Wi-Fi');
+    const runner = new ProbeRunner(start, undefined, undefined, undefined, resolveInterface);
     const results = await runner.testRealDelay(synthetic(258), { ...createDefaultSettings(), delayTestConcurrency: 70 });
     expect(results).toHaveLength(258);
     expect(start.mock.calls.map(([, ports]) => ports.length)).toEqual([33, 3]);
+    expect(start.mock.calls.map(([json]) => JSON.parse(json).route.default_interface)).toEqual(['Ethernet', 'Wi-Fi']);
     const secrets = start.mock.calls.map(([json]) => JSON.parse(json).experimental.clash_api.secret);
     expect(secrets[0]).not.toBe(secrets[1]);
   });
@@ -298,6 +300,51 @@ describe('ProbeRunner', () => {
       const { outbounds } = JSON.parse(config) as { outbounds: Record<string, unknown>[] };
       expect(outbounds.find(({ type }) => type === 'hysteria2')).toMatchObject({ up_mbps: 50 });
       expect(outbounds.find(({ type }) => type === 'hysteria2')).not.toHaveProperty('down_mbps');
+    }
+  });
+
+  it.each(['testRealDelay', 'testDownloadSpeed'] as const)('passes interface, DNS and IPv6 settings to %s', async (method) => {
+    const { start } = proxyStub((_req, res) => { res.end('mock'); });
+    const runner = new ProbeRunner(start, async () => 'modern', undefined, undefined, async () => '  Ethernet 2  ');
+    const [result] = await runner[method](synthetic(1), {
+      ...createDefaultSettings(), dnsDirect: 'https://192.0.2.1/dns-query', ipv6Enabled: true,
+      delayTestUrl: 'http://example.com/delay', speedTestUrl: 'http://example.com/download',
+    });
+    expect(result.error).toBeUndefined();
+    expect(JSON.parse(start.mock.calls[0][0])).toMatchObject({
+      route: {
+        default_interface: 'Ethernet 2',
+        default_domain_resolver: { server: 'dns-direct', strategy: 'prefer_ipv4' },
+      },
+      dns: {
+        strategy: 'prefer_ipv4',
+        servers: [{ type: 'https', tag: 'dns-direct', server: '192.0.2.1', path: '/dns-query' }],
+      },
+    });
+  });
+
+  it.each(['sync', 'async'])('completes probes after a %s lookup failure or a blank name', async (failure) => {
+    const { start } = proxyStub((_req, res) => { res.end('mock'); });
+    const resolveInterface = vi.fn(async () => '   ').mockImplementationOnce(() => {
+      if (failure === 'sync') throw new Error('lookup failed');
+      return Promise.reject(new Error('lookup failed'));
+    });
+    const runner = new ProbeRunner(start, async () => 'modern', undefined, undefined, resolveInterface);
+    const settings = {
+      ...createDefaultSettings(), dnsDirect: 'https://192.0.2.1/dns-query',
+      delayTestUrl: 'http://example.com/delay', speedTestUrl: 'http://example.com/download',
+    };
+    const [delay] = await runner.testRealDelay(synthetic(1), settings);
+    const [speed] = await runner.testDownloadSpeed(synthetic(1), settings);
+    expect(delay).toMatchObject({ kind: 'realDelay', latencyMs: expect.any(Number) });
+    expect(delay.error).toBeUndefined();
+    expect(speed).toMatchObject({ kind: 'speed', bytesDownloaded: 4 });
+    expect(resolveInterface).toHaveBeenCalledTimes(2);
+    for (const [json] of start.mock.calls) {
+      const config = JSON.parse(json);
+      expect(config.route).not.toHaveProperty('default_interface');
+      expect(config.route.default_domain_resolver).toBe('dns-local');
+      expect(config.dns.servers).toEqual([{ type: 'local', tag: 'dns-local' }]);
     }
   });
 

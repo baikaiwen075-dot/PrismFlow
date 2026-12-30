@@ -158,6 +158,7 @@ export class ProbeRunner {
       endpoint: ClashEndpoint, selectorTag: string, nodeTag: string, signal: AbortSignal,
     ) => Promise<void>,
     private readonly clashReady?: (endpoint: ClashEndpoint, signal: AbortSignal) => Promise<boolean>,
+    private readonly defaultInterface?: () => Promise<string | undefined>,
   ) {}
 
   hasActiveTests(): boolean { return this.active.size > 0; }
@@ -196,9 +197,16 @@ export class ProbeRunner {
       const maxWorkers = Math.min(32, Math.max(1, Math.floor(concurrency) || 1));
       for (let index = 0; index < nodes.length && !signal.aborted; index += maxPoolNodes) {
         const chunk = nodes.slice(index, index + maxPoolNodes);
+        let defaultInterface: string | undefined;
+        try {
+          defaultInterface = (await this.defaultInterface?.())?.trim() || undefined;
+        } catch {
+          // A failed lookup still leaves the main TUN's process-path bypass in place.
+        }
         // Compile once using placeholders. Skipped peers must not consume worker ports.
         const built = buildProbePoolConfig({
           nodes: chunk, schema, clashApiPort: maxWorkers + 1, clashApiSecret: randomUUID(),
+          defaultInterface, dnsDirect: settings.dnsDirect, ipv6Enabled: settings.ipv6Enabled,
           workerPorts: Array.from({ length: maxWorkers }, (_, w) => w + 1),
           hysteria2DefaultUpMbps: settings.hysteria2DefaultUpMbps,
           hysteria2DefaultDownMbps: settings.hysteria2DefaultDownMbps,
@@ -314,6 +322,8 @@ export class ProbeRunner {
 
 export function createProbeRunner(
   executable: string, runtime: string, schema: () => Promise<SingBoxConfigOptions['schema']>,
+  defaultInterface?: () => Promise<string | undefined>,
 ): ProbeRunner {
-  return new ProbeRunner((config) => launchCore(executable, runtime, config, () => {}), schema);
+  return new ProbeRunner((config) => launchCore(executable, runtime, config, () => {}), schema,
+    undefined, undefined, defaultInterface);
 }

@@ -153,7 +153,7 @@ export function resolveWinInetHelperPath(): string | undefined {
 }
 
 export async function runWinInetHelper(
-  helperPath: string, command: 'read' | 'apply' | 'is-admin' | 'layout', stdin = '',
+  helperPath: string, command: 'read' | 'apply' | 'is-admin' | 'layout' | 'default-interface', stdin = '',
 ): Promise<string> {
   const task = promisify(execFile)(helperPath, [command], { windowsHide: true, timeout: 15_000 });
   // Keep private settings off argv. execFile reports errors if the helper exits early.

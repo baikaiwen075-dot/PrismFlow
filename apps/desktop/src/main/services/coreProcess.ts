@@ -63,6 +63,37 @@ export function withRuntimeCache(configJson: string, runtime: string): string {
   return JSON.stringify(config);
 }
 
+export function withTunProcessBypass(configJson: string, processPaths: readonly string[]): string {
+  const missing = new Map<string, string>();
+  for (const path of processPaths) {
+    const trimmed = path.trim();
+    const key = trimmed.toLowerCase();
+    if (trimmed && !missing.has(key)) missing.set(key, trimmed);
+  }
+  if (!missing.size) return configJson;
+
+  const config = JSON.parse(configJson) as {
+    inbounds?: Array<{ type?: unknown }>;
+    route?: { rules?: Array<Record<string, unknown>> };
+  } | null;
+  const rules = config?.route?.rules;
+  if (!Array.isArray(config?.inbounds) || !config.inbounds.some((inbound) => inbound?.type === 'tun') ||
+      !Array.isArray(rules)) return configJson;
+
+  // Only unconditional process-path routes ahead of all other actions guarantee bypass.
+  for (const rule of rules) {
+    if (rule?.action !== 'route' || rule.outbound !== 'direct' || !('process_path' in rule)) break;
+    if (Object.keys(rule).some((key) => !['process_path', 'action', 'outbound'].includes(key))) continue;
+    const paths = Array.isArray(rule.process_path) ? rule.process_path : [rule.process_path];
+    for (const path of paths) {
+      if (typeof path === 'string') missing.delete(path.toLowerCase());
+    }
+    if (!missing.size) return configJson;
+  }
+  rules.unshift({ process_path: [...missing.values()], action: 'route', outbound: 'direct' });
+  return JSON.stringify(config);
+}
+
 export function probeSchema(version: string | null): NonNullable<SingBoxConfigOptions['schema']> {
   const [major, minor] = (version ?? '').split('.').map(Number);
   return major > 1 || (major === 1 && minor >= 13) ? 'modern' : '1.11';

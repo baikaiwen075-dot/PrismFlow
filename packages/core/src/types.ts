@@ -390,6 +390,8 @@ export interface SingBoxConfigOptions {
   hotSwitch?: boolean;
   clashApiSecret: string;
   platform?: NativePlatform;
+  /** Exact executable path(s) (e.g. Windows sing-box.exe) to bypass TUN directly on desktop. */
+  bypassProcessPaths?: string[];
   /** The default uses the sing-box 1.11/1.12 configuration format. */
   schema?: '1.11' | 'modern';
 }
@@ -397,6 +399,9 @@ export interface SingBoxConfigOptions {
 export interface ProbeBatchConfigOptions {
   nodes: ProxyNode[];
   startPort: number;
+  defaultInterface?: string;
+  dnsDirect?: string;
+  ipv6Enabled?: boolean;
   logLevel?: string;
   schema?: SingBoxConfigOptions['schema'];
   hysteria2DefaultUpMbps?: number;
@@ -414,6 +419,9 @@ export interface ProbePoolConfigOptions {
   workerPorts: number[];
   clashApiPort: number;
   clashApiSecret: string;
+  defaultInterface?: string;
+  dnsDirect?: string;
+  ipv6Enabled?: boolean;
   logLevel?: string;
   schema?: SingBoxConfigOptions['schema'];
   hysteria2DefaultUpMbps?: number;

@@ -292,7 +292,7 @@ describe('WinINET helper', () => {
     expect((await readFile(source, 'utf8')).replace(/\r\n/g, '\n')).toContain(interop.replace(/\r\n/g, '\n'));
   });
 
-  it.runIf(process.platform === 'win32')('checks native layout, admin status and the read-only snapshot', async () => {
+  async function nativeHelper() {
     let helper = fileURLToPath(new URL('../../dist/bin/prismflow-wininet.exe', import.meta.url));
     if (!existsSync(helper)) {
       const compiler = ['Framework64', 'Framework']
@@ -303,11 +303,20 @@ describe('WinINET helper', () => {
       execFileSync(compiler, ['/nologo', '/optimize+', '/platform:anycpu', '/target:exe', `/out:${helper}`, source],
         { windowsHide: true });
     }
+    return helper;
+  }
+
+  it.runIf(process.platform === 'win32')('checks native layout and admin status', async () => {
+    const helper = await nativeHelper();
     const layout = (await runWinInetHelper(helper, 'layout')).trim().split(/\s+/).map(Number);
     expect(layout).toEqual(layout[0] === 8 ? [8, 8, 16, 8, 32, 24] : [4, 8, 12, 4, 20, 16]);
     expect((await runWinInetHelper(helper, 'is-admin')).trim()).toMatch(/^(true|false)$/);
-    // Validate without ever printing system proxy values or executing a write.
-    const json = await runWinInetHelper(helper, 'read');
+  }, 60_000);
+
+  // Keep the real HKCU snapshot out of the self-contained Windows unit tests.
+  const liveSnapshot = process.platform === 'win32' && process.env.PRISMFLOW_TEST_SYSTEM_PROXY_READ === '1';
+  it.runIf(liveSnapshot)('checks the read-only system proxy snapshot', async () => {
+    const json = await runWinInetHelper(await nativeHelper(), 'read');
     const values = JSON.parse(json) as ProxyValues;
     expect(typeof values.Connection?.Flags).toBe('number');
     expect(values.AutoDetect).toBe(Boolean((values.Connection?.Flags ?? 0) & 8));

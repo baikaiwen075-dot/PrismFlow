@@ -10,13 +10,13 @@ fi
 
 temp="$(mktemp -d)"
 trap 'rm -rf -- "$temp"' EXIT
-git clone --depth 1 --branch v1.11.15 https://github.com/SagerNet/sing-box.git "$temp/source"
+git clone --depth 1 --branch v1.14.12 https://github.com/SagerNet/sing-box.git "$temp/source"
 cd "$temp/source"
 export GOBIN="$(go env GOPATH)/bin"
 export PATH="$GOBIN:$PATH"
-go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.4
-go install github.com/sagernet/gomobile/cmd/gobind@v0.1.4
-go run ./cmd/internal/build_libbox -target android
+go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.13
+go install github.com/sagernet/gomobile/cmd/gobind@v0.1.13
+go run ./cmd/internal/build_libbox -target android -platform android/arm64,android/arm
 test -s libbox.aar
 mkdir -p "$(dirname "$destination")"
 cp -n libbox.aar "$destination"

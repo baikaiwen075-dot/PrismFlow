@@ -56,14 +56,14 @@ npm run dev:desktop
 
 ### Android · Capacitor + Gradle
 
-Android 设备需运行 Android 8.0（API 26）或更高版本。构建需安装 Android SDK 35、Build Tools 35、Gradle 8.11.1 和 JDK 21，并设置 `ANDROID_HOME`。首次生成 libbox 还需 Go 1.24、OpenJDK 17 和 NDK 28.0.13004108。
+Android 设备需运行 Android 8.0（API 26）或更高版本。构建需安装 Android SDK 35、Build Tools 35、Gradle 8.11.1 和 JDK 21，并设置 `ANDROID_HOME`。首次生成 libbox 还需 Go 1.26、OpenJDK 17 和 NDK 28.0.13004108。
 
 1. 在仓库根目录运行 `npm run build:core` 和 `npm run build:ui`。
-2. 使用 OpenJDK 17 运行 `bash apps/android/scripts/fetch-libbox.sh`，或在 Windows 执行 `./apps/android/scripts/fetch-libbox.ps1`。脚本从 sing-box 固定标签 `v1.11.15` 构建 `apps/android/android/app/libs/libbox.aar`。上游该标签发布 APK 和命令行内核，AAR 由官方 `build_libbox` 工具从源码生成。也可以将自行构建的同版本 AAR 放入该目录。[上游发布资产](https://github.com/SagerNet/sing-box/releases/tag/v1.11.15)
+2. 使用 OpenJDK 17 运行 `bash apps/android/scripts/fetch-libbox.sh`，或在 Windows 执行 `./apps/android/scripts/fetch-libbox.ps1`。脚本使用 `gomobile` 和 `gobind` v0.1.13，从 [sing-box v1.14.12](https://github.com/SagerNet/sing-box/releases/tag/v1.14.12) 源码构建 `apps/android/android/app/libs/libbox.aar`，仅包含 `arm64-v8a` 和 `armeabi-v7a`。脚本会复用已有的 AAR，升级前请先移走旧版文件。
 3. 切换到 JDK 21。在 `apps/android` 中运行 `npm install` 和 `npm run sync`，将 Vite 构建产物同步进 Android WebView。
-4. 在 `apps/android/android` 中运行 `gradle :app:assembleDebug`。APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。可使用 `adb install -r app/build/outputs/apk/debug/app-debug.apk` 安装并首次在应用内授权 VPN。随后可将 PrismFlow 添加到系统快速设置。
+4. 在 `apps/android/android` 中运行 `gradle :app:testDebugUnitTest :app:assembleDebug`，校验绑定并构建调试版。可使用 `adb install -r app/build/outputs/apk/debug/app-universal-debug.apk` 安装并首次在应用内授权 VPN。随后可将 PrismFlow 添加到系统快速设置。
 
-`LibboxAdapter` 使用 `io.nekohasekai.libbox.Libbox.setup(SetupOptions)`、`newService(String, PlatformInterface)`、`BoxService.start()` 和 `close()`。平台回调 `openTun(TunOptions)` 提供 Android TUN 文件描述符。更新内核时需一并验证绑定与配置格式。[上游绑定源码](https://github.com/SagerNet/sing-box/tree/v1.11.15/experimental/libbox)
+`LibboxAdapter` 在各进程中调用一次 `Libbox.setup(SetupOptions)`，通过 `Libbox.newCommandServer(CommandServerHandler, PlatformInterface)` 创建 [CommandServer](https://github.com/SagerNet/sing-box/blob/v1.14.12/experimental/libbox/command_server.go)。VPN 和探针均使用 `startOrReloadService(String, OverrideOptions)` 启动服务，无需开启命令监听端口。关闭时依次调用 `closeService()`、`close()`。平台通过 `openTun(TunOptions)` 提供 TUN 文件描述符，通过 `LocalDNSTransport` 在物理网络上解析本地 DNS。[上游绑定源码](https://github.com/SagerNet/sing-box/tree/v1.14.12/experimental/libbox)
 
 ### Releases · 发布
 
@@ -73,4 +73,4 @@ Android 设备需运行 Android 8.0（API 26）或更高版本。构建需安装
 
 应用自带的节点和订阅数量均为零。你导入的订阅、节点及凭据保存在设备的应用私有存储中。订阅更新与速度测试会向你配置的地址发起请求。仓库通过 `.gitignore` 排除本地配置、签名文件、内核二进制与构建产物。
 
-PrismFlow 采用 **GPL-3.0-or-later**，使用 [SagerNet/sing-box](https://github.com/SagerNet/sing-box) 的内核和 Android libbox 绑定。上游源码及许可见 [sing-box v1.11.15](https://github.com/SagerNet/sing-box/tree/v1.11.15) 和 [GNU GPL v3](https://www.gnu.org/licenses/gpl-3.0.html)。
+PrismFlow 采用 **GPL-3.0-or-later**，使用 [SagerNet/sing-box](https://github.com/SagerNet/sing-box) 的内核和 Android libbox 绑定。上游源码及许可见 [sing-box v1.14.12](https://github.com/SagerNet/sing-box/tree/v1.14.12) 和 [GNU GPL v3](https://www.gnu.org/licenses/gpl-3.0.html)。

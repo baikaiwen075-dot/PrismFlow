@@ -6,6 +6,17 @@ import android.net.VpnService
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import org.json.JSONObject
+
+internal fun isModernSessionConfig(configJson: String): Boolean = runCatching {
+    val route = JSONObject(configJson).optJSONObject("route") ?: return false
+    if (!route.has("default_domain_resolver") || route.isNull("default_domain_resolver")) return false
+    when (val resolver = route.get("default_domain_resolver")) {
+        is String -> resolver.isNotBlank()
+        is JSONObject -> resolver.optString("server").isNotBlank()
+        else -> false
+    }
+}.getOrDefault(false)
 
 class ProxyTileService : TileService() {
     override fun onStartListening() {
@@ -42,6 +53,7 @@ class ProxyTileService : TileService() {
     private fun hasSavedSession(): Boolean {
         val session = readJson(ProxyVpnService.SESSION) ?: return false
         if (session.optBoolean("stale", false)) return false
+        if (!isModernSessionConfig(session.optString("configJson"))) return false
         val state = readJson("state.json") ?: return false
         val nodeId = session.optString("nodeId")
         if (nodeId.isBlank()) return false

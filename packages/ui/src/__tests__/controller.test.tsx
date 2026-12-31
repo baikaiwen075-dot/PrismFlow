@@ -1,4 +1,5 @@
 import { createInitialState, parseProxyUris, proxyOutboundTag, type CoreStatus, type PersistedState, type PrismBridge } from '@prismflow/core'
+import * as React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, expect, it, vi } from 'vitest'
 import { getPrismBridge } from '../bridge'
@@ -8,19 +9,24 @@ import { PrismContext, sameCoreStatus, usePrismController } from '../usePrism'
 import { NodesView } from '../views/NodesView'
 
 vi.mock('../bridge', () => ({ getPrismBridge: vi.fn() }))
+vi.mock('react', async (importOriginal) => ({ ...await importOriginal<typeof React>() }))
 afterEach(() => { vi.restoreAllMocks() })
 
-async function setup(count = 2) {
+async function setup(count = 2, platform: 'browser' | 'android' = 'browser') {
   const state = createInitialState()
   const example = parseProxyUris('socks://example.com:1080#Example', state.groups[0].id).nodes[0]
   state.nodes = Array.from({ length: count }, (_, i) => ({ ...example, id: 'n' + i, port: 1080 + i }))
   state.settings.routingMode = 'rule'
   state.settings.systemProxyMode = 'clear'
-  const status: CoreStatus = { running: true, nodeId: 'n0', startedAt: 1, coreVersion: '1.14.0' }
+  const status: CoreStatus = platform === 'android'
+    ? { running: false }
+    : { running: true, nodeId: 'n0', startedAt: 1, coreVersion: '1.14.0' }
   const bridge = {
     loadState: async () => state,
     getCoreStatus: async () => ({ ...status }),
-    getPlatformInfo: async () => ({ platform: 'browser' as const }),
+    getPlatformInfo: async () => ({ platform }),
+    getCoreVersion: vi.fn(async () => '1.14.12'),
+    startProxy: vi.fn<PrismBridge['startProxy']>(async () => {}),
     saveState: vi.fn(async (_state: PersistedState) => {}),
     selectNode: vi.fn(async (id: string) => { status.nodeId = id; return true }),
     setRoutingMode: vi.fn(async () => true),
@@ -31,6 +37,13 @@ async function setup(count = 2) {
     testDownloadSpeed: vi.fn<PrismBridge['testDownloadSpeed']>(),
   } satisfies Partial<PrismBridge>
   vi.mocked(getPrismBridge).mockReturnValue(bridge as unknown as PrismBridge)
+  if (platform === 'android') {
+    // Static rendering cannot re-render after initialize() sets the native platform.
+    const useState = React.useState
+    const info = await bridge.getPlatformInfo()
+    vi.spyOn(React, 'useState').mockImplementation((initial?: unknown) =>
+      useState(initial && typeof initial === 'object' && 'platform' in initial ? info : initial))
+  }
   let controller!: ReturnType<typeof usePrismController>
   function Capture() {
     controller = usePrismController()
@@ -40,6 +53,18 @@ async function setup(count = 2) {
   await controller.initialize()
   return { controller, state, bridge }
 }
+
+it('queries the Android core when status omits its version and starts a modern TUN session', async () => {
+  const { controller, state, bridge } = await setup(1, 'android')
+  expect(controller.platform).toBe('android')
+  expect(await controller.connect(state.nodes[0])).toBe(true)
+  expect(bridge.getCoreVersion).toHaveBeenCalledTimes(1)
+  expect(bridge.startProxy).toHaveBeenCalledTimes(1)
+  const config = JSON.parse(bridge.startProxy.mock.calls[0][1])
+  expect(config.route.default_domain_resolver).toMatchObject({ server: 'dns-direct' })
+  expect(config.dns.servers).toContainEqual({ type: 'local', tag: 'dns-local' })
+  expect(config.inbounds).toContainEqual(expect.objectContaining({ type: 'tun', auto_route: true }))
+})
 
 it('persists sixty instant progress events and the repeated result array exactly once', async () => {
   const { controller, state, bridge } = await setup(60)

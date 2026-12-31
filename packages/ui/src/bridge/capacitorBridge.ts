@@ -1,11 +1,12 @@
 import { isValidGithubRepo, isValidHttpsUrl, normalizePersistedState, parseGithubRelease, type AppSettings,
-  type PrismBridge, type ProxyNode, type TestBatchProgress, type NodeTestResult } from '@prismflow/core'
+  type PrismBridge, type ProxyNode, type TestBatchProgress, type NodeTestResult, type ProbePoolConfigOptions } from '@prismflow/core'
 
 function probeSecret(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(24)), (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
 interface ListenerHandle { remove(): Promise<void> }
+type ProbeSchema = NonNullable<ProbePoolConfigOptions['schema']>
 type NativeMethod = Exclude<keyof PrismBridge, 'onTraffic' | 'onLog' | 'onUpdateProgress' | 'onStatusChange' | 'onStateChange' | 'getTelemetrySnapshot'>
 type NativePlugin = Record<NativeMethod, (options?: object) => Promise<unknown>> & {
   addListener(event: string, listener: (value: never) => void): ListenerHandle | Promise<ListenerHandle>
@@ -19,7 +20,24 @@ declare global {
 
 export function createCapacitorBridge(plugin: NativePlugin): PrismBridge {
   let sequence = 0
+  let cachedProbeSchema: ProbeSchema | undefined
   const invoke = <T>(method: NativeMethod, options?: object) => plugin[method](options) as Promise<T>
+  const resolveProbeSchema = async (): Promise<ProbeSchema> => {
+    if (typeof plugin.getCoreVersion !== 'function') return 'modern'
+    if (cachedProbeSchema) return cachedProbeSchema
+    try {
+      const { version } = await invoke<{ version: string | null }>('getCoreVersion')
+      const match = /\b(?:v)?(\d+)\.(\d+)/.exec(version ?? '')
+      if (!match) return 'modern'
+      const major = Number(match[1])
+      const minor = Number(match[2])
+      cachedProbeSchema = major > 1 || (major === 1 && minor >= 13) ? 'modern' : '1.11'
+      return cachedProbeSchema
+    } catch {
+      // Retry on the next batch if the native core was not ready.
+      return 'modern'
+    }
+  }
   const listen = <T>(event: string, listener: (value: T) => void) => {
     let active = true
     const handle = Promise.resolve(plugin.addListener(event, (value: T) => { if (active) listener(value) }))
@@ -49,6 +67,7 @@ export function createCapacitorBridge(plugin: NativePlugin): PrismBridge {
     onProgress?: (progress: TestBatchProgress) => void,
   ): Promise<NodeTestResult[]> => {
     const { buildProbePoolConfig } = await import('@prismflow/core/singbox')
+    const schema = await resolveProbeSchema()
     const maxPoolNodes = 64
     const concurrency = kind === 'speed' ? settings.speedTestConcurrency : settings.delayTestConcurrency
     const pools: Array<{ config: Record<string, unknown>; nodeIds: string[]; nodeTags: string[]; selectorTags: string[] }> = []
@@ -67,7 +86,7 @@ export function createCapacitorBridge(plugin: NativePlugin): PrismBridge {
         const workerCount = Math.min(chunk.length, kind === 'speed' ? 2 : 4, Math.max(1, Math.floor(concurrency) || 1))
         const built = buildProbePoolConfig({
           nodes: chunk,
-          schema: '1.11',
+          schema,
           workerPorts: Array.from({ length: workerCount }, (_, w) => w + 1),
           clashApiPort: workerCount + 1,
           clashApiSecret: probeSecret(),

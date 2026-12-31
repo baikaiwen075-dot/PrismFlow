@@ -244,7 +244,7 @@ export function usePrismController() {
   const configure = useCallback(async (node: ProxyNode, current: PersistedState) => {
     const { settings, rules, nodes, groups, scenarios } = current
     const native = platform.platform === 'browser' ? undefined : platform.platform
-    const detectedVersion = native === 'windows' && !statusRef.current.coreVersion
+    const detectedVersion = (native === 'windows' || native === 'android') && !statusRef.current.coreVersion
       ? await bridge.getCoreVersion().catch(() => statusRef.current.coreVersion ?? null)
       : statusRef.current.coreVersion
     const version = /\b(?:v)?(\d+)\.(\d+)/.exec(detectedVersion ?? statusRef.current.coreVersion ?? '')

@@ -34,7 +34,8 @@ interface ProbePool {
   config: {
     inbounds: Array<{ listen_port: number }>
     experimental: { clash_api: { external_controller: string; secret: string } }
-    route: { final: string }
+    route: { final?: string; default_domain_resolver?: string }
+    dns?: { servers: Array<{ type: string; tag: string }> }
   }
   nodeIds: string[]
   nodeTags: string[]
@@ -45,6 +46,55 @@ describe('createCapacitorBridge probe pools', () => {
   const base = parseProxyUris('socks5://example.com:1080', 'manual').nodes[0]
   const valid = Array.from({ length: 66 }, (_, index) => ({ ...base, id: 'n-' + (index + 1) }))
   const invalid = { ...base, id: 'invalid', port: 0 } satisfies ProxyNode
+
+  function expectModern(config: ProbePool['config']) {
+    expect(config.route.default_domain_resolver).toBe('dns-local')
+    expect(config.dns?.servers).toContainEqual({ type: 'local', tag: 'dns-local' })
+    expect(config.route).not.toHaveProperty('final')
+  }
+
+  function captureProbes(getCoreVersion: () => Promise<{ version: string | null }>) {
+    const configs: ProbePool['config'][] = []
+    const probe = async ({ pools }: { pools: ProbePool[] }) => {
+      configs.push(...pools.map((pool) => pool.config))
+      return { results: [] }
+    }
+    const bridge = createCapacitorBridge({ getCoreVersion, testRealDelay: probe, testDownloadSpeed: probe } as never)
+    return { bridge, configs }
+  }
+
+  it.each([
+    ['1.14.12', 'modern'], ['sing-box version v1.13.0', 'modern'], ['v2.0', 'modern'],
+    ['1.12.0', '1.11'], ['1.11.15', '1.11'],
+  ])('uses %s to select %s and caches it across delay and speed tests', async (version, schema) => {
+    const getCoreVersion = vi.fn(async () => ({ version }))
+    const { bridge, configs } = captureProbes(getCoreVersion)
+    await bridge.testRealDelay([base], createDefaultSettings())
+    await bridge.testDownloadSpeed([base], createDefaultSettings())
+    expect(getCoreVersion).toHaveBeenCalledTimes(1)
+    expect(configs).toHaveLength(2)
+    for (const config of configs) {
+      if (schema === 'modern') expectModern(config)
+      else {
+        expect(config.route.final).toBe('probe-block')
+        expect(config.route).not.toHaveProperty('default_domain_resolver')
+      }
+    }
+  })
+
+  it.each([null, '', 'unknown', new Error('unavailable')])('retries after a temporary version result of %s', async (first) => {
+    const getCoreVersion = vi.fn<() => Promise<{ version: string | null }>>().mockResolvedValue({ version: '1.11.15' })
+    if (first instanceof Error) getCoreVersion.mockRejectedValueOnce(first)
+    else getCoreVersion.mockResolvedValueOnce({ version: first })
+    const { bridge, configs } = captureProbes(getCoreVersion)
+    await bridge.testRealDelay(valid, createDefaultSettings())
+    expect(getCoreVersion).toHaveBeenCalledTimes(1)
+    expect(configs).toHaveLength(2)
+    configs.forEach(expectModern)
+    await bridge.testDownloadSpeed([base], createDefaultSettings())
+    expect(getCoreVersion).toHaveBeenCalledTimes(2)
+    expect(configs[2].route.final).toBe('probe-block')
+  })
 
   it('chunks at 64, aligns skipped tags and combines immediate and native progress', async () => {
     const nodes = [invalid, ...valid]
@@ -58,7 +108,8 @@ describe('createCapacitorBridge probe pools', () => {
       expect(first.nodeTags).toEqual(Array.from({ length: 63 }, (_, i) => 'probe-node-' + (i + 2)))
       expect(first.selectorTags).toEqual(['probe-sel-0', 'probe-sel-1', 'probe-sel-2', 'probe-sel-3'])
       expect(first.config.inbounds.map(({ listen_port }) => listen_port)).toEqual([1, 2, 3, 4])
-      expect(first.config.route.final).toBe('probe-block')
+      expectModern(first.config)
+      expectModern(second.config)
       const api = first.config.experimental.clash_api
       expect(api.external_controller).toBe('127.0.0.1:5')
       expect(api.secret).toBeTruthy()

@@ -274,8 +274,16 @@ class ProxyVpnService : VpnService() {
         prefixes("getInet4Address") { ip, bits -> builder.addAddress(ip, bits) }
         prefixes("getInet6Address") { ip, bits -> builder.addAddress(ip, bits) }
         if (options.call("getAutoRoute") == true) {
-            val dns = checkNotNull(options.call("getDNSServerAddress"))
-            builder.addDnsServer(dns.call("getValue") as String)
+            val dnsMode = options.call("getDNSMode")?.call("getValue") as? String
+            if (dnsMode != "disabled") {
+                val dnsIterator = options.call("getDNSServerAddress")
+                if (dnsIterator != null) {
+                    while (dnsIterator.call("hasNext") == true) {
+                        val server = dnsIterator.call("next") as? String
+                        if (!server.isNullOrBlank()) builder.addDnsServer(server)
+                    }
+                }
+            }
             prefixes("getInet4RouteRange") { ip, bits -> builder.addRoute(ip, bits) }
             prefixes("getInet6RouteRange") { ip, bits -> builder.addRoute(ip, bits) }
         }

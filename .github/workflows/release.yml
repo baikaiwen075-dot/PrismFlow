@@ -93,11 +93,11 @@ jobs:
         id: libbox-cache
         with:
           path: apps/android/android/app/libs/libbox.aar
-          key: libbox-android-v1.11.15-${{ hashFiles('apps/android/scripts/fetch-libbox.sh') }}
+          key: libbox-android-v1.14.12-${{ hashFiles('apps/android/scripts/fetch-libbox.sh') }}
       - uses: actions/setup-go@v5
         if: steps.libbox-cache.outputs.cache-hit != 'true'
         with:
-          go-version: '1.24.x'
+          go-version: '1.26.x'
           cache: false
       - uses: actions/setup-java@v4
         if: steps.libbox-cache.outputs.cache-hit != 'true'

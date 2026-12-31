@@ -64,6 +64,7 @@ kotlin { jvmToolchain(21) }
 
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240205")
     implementation(project(":capacitor-android"))
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.core:core-ktx:1.15.0")
